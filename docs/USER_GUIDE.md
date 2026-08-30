@@ -589,6 +589,12 @@ Regenerates routine per-user FLAC from the authoritative journals.
 - With IDs, it rebuilds exactly those users, including a currently healthy
   track when explicitly requested.
 
+If continuation names users whose legacy post-disconnect transport tails need
+recovery, pass those user IDs explicitly even when `tracks.json` marks their
+tracks complete. Repeat recovery after upgrading if the named user was last
+recovered by an older EchoScribe version; that recovery could not include the
+newly recognised tail.
+
 Recovery requires `awaiting_operator`. It writes through the normal
 `.flac.part` to `.flac` publication lifecycle, updates `tracks.json`, records
 durable recovery evidence, and remains in `awaiting_operator`.
@@ -620,7 +626,8 @@ authority:
   without unnecessarily repeating recording recovery validation.
 
 This command never performs track recovery. Run `recover` first when routine
-tracks are incomplete.
+tracks are incomplete, or explicitly recover any post-disconnect tail users
+named by continuation even when their tracks are marked complete.
 
 ### 10.8 `echoscribe build-work-items <session> <config>`
 
@@ -787,7 +794,7 @@ warm-up, and cleans its temporary bounded WAV files.
 
 ## 11. Recovery playbooks
 
-### 11.1 Incomplete recording track
+### 11.1 Incomplete or legacy-tail recording track
 
 1. Read the command error and shutdown telemetry.
 2. Inspect the session:
@@ -798,7 +805,9 @@ warm-up, and cleans its temporary bounded WAV files.
 
 3. Correct the external cause first, such as disk capacity or resource
    pressure.
-4. Recover all incomplete tracks or selected users:
+4. Recover all incomplete tracks or selected users. If continuation reports a
+   post-disconnect transport tail, name every reported user explicitly even if
+   the track is currently marked complete:
 
    ```sh
    echoscribe recover recordings/session-...
@@ -943,6 +952,21 @@ use configured `continue`. Do not edit `results.jsonl` to make the error vanish.
 Read `session.json` failures and checkpoints, inspect journal health, and check
 `tracks.json`. Use recording recovery only for derived track faults. Use
 configured continuation for transcription or post-recording stage failures.
+
+### Continuation requires post-disconnect transport-tail recovery
+
+The named user's current FLAC may be marked complete but still predate
+tail-aware recovery. Rebuild each user named by the error, then retry the same
+continuation command:
+
+```sh
+echoscribe recover recordings/session-... <reported-user-id>
+echoscribe continue recordings/session-... echoscribe.toml
+```
+
+Repeat the recovery even if that user was recovered before EchoScribe gained
+post-disconnect tail attribution. Older generic recovery evidence does not
+prove that the tail is present in the FLAC.
 
 ### A `.flac.part` file can be played
 
