@@ -807,7 +807,11 @@ fn write_and_observe(
                         username,
                     })
                 }
-                SessionEvent::UserDisconnected { user_id, .. } => {
+                SessionEvent::UserDisconnected {
+                    elapsed_nanos,
+                    user_id,
+                    ..
+                } => {
                     let discord_user_id = user_id.parse::<u64>().map_err(|_| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -816,7 +820,7 @@ fn write_and_observe(
                             ),
                         )
                     })?;
-                    identity_router.observe_disconnect(discord_user_id);
+                    identity_router.observe_disconnect(discord_user_id, elapsed_nanos);
                     Vec::new()
                 }
                 SessionEvent::UnresolvedSsrcAbandoned { .. } => Vec::new(),

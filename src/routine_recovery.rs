@@ -24,6 +24,7 @@ use flac_codec::{
 use crate::{
     artifacts::TRACK_DIRECTORY_NAME,
     diagnostics::{CHANNELS, DecodedFrame, SAMPLE_RATE, SAMPLES_PER_TICK},
+    identity::POST_DISCONNECT_GRACE_NANOS,
     operation_lease::SessionOperationLease,
     recover,
     session::{
@@ -303,10 +304,18 @@ struct MappingInterval {
     user_id: u64,
 }
 
+#[derive(Clone, Copy)]
+struct RetiredMappingInterval {
+    interval: MappingInterval,
+    disconnected_at_nanos: u64,
+    expires_at_nanos: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct MappingTimeline {
     intervals: HashMap<u32, Vec<MappingInterval>>,
     unresolved_ssrcs: HashSet<u32>,
+    post_disconnect_tail_recovery_users: HashSet<u64>,
 }
 
 impl MappingTimeline {
@@ -351,13 +360,17 @@ impl MappingTimeline {
     pub(crate) fn unresolved_ssrcs(&self) -> &HashSet<u32> {
         &self.unresolved_ssrcs
     }
+
+    pub(crate) fn post_disconnect_tail_recovery_users(&self) -> &HashSet<u64> {
+        &self.post_disconnect_tail_recovery_users
+    }
 }
 
 #[derive(Default)]
 struct MappingBuilder {
     timeline: MappingTimeline,
     current: HashMap<u32, MappingInterval>,
-    unmapped_since: HashMap<u32, u64>,
+    retired: HashMap<u32, RetiredMappingInterval>,
 }
 
 impl MappingBuilder {
@@ -392,8 +405,12 @@ impl MappingBuilder {
                 let start_nanos = if let Some(current) = self.current.remove(&ssrc) {
                     self.close(ssrc, current, elapsed_nanos);
                     elapsed_nanos
+                } else if let Some(retired) = self.retired.remove(&ssrc) {
+                    let retirement_end = elapsed_nanos.min(retired.expires_at_nanos);
+                    self.close(ssrc, retired.interval, retirement_end);
+                    retirement_end
                 } else {
-                    self.unmapped_since.remove(&ssrc).unwrap_or(0)
+                    0
                 };
                 self.current.insert(
                     ssrc,
@@ -421,16 +438,38 @@ impl MappingBuilder {
                         .current
                         .remove(&ssrc)
                         .expect("mapped SSRC was collected above");
-                    self.close(ssrc, interval, elapsed_nanos);
-                    self.unmapped_since.insert(ssrc, elapsed_nanos);
+                    self.retired.insert(
+                        ssrc,
+                        RetiredMappingInterval {
+                            interval,
+                            disconnected_at_nanos: elapsed_nanos,
+                            expires_at_nanos: elapsed_nanos
+                                .saturating_add(POST_DISCONNECT_GRACE_NANOS),
+                        },
+                    );
                 }
             }
             SessionEvent::UserIdentity { format, .. } => {
                 require_event_format(format, line, path)?;
             }
-            SessionEvent::UnresolvedSsrcAbandoned { format, ssrc, .. } => {
+            SessionEvent::UnresolvedSsrcAbandoned {
+                format,
+                elapsed_nanos,
+                ssrc,
+                first_tick,
+                last_tick,
+                ..
+            } => {
                 require_event_format(format, line, path)?;
-                self.timeline.unresolved_ssrcs.insert(ssrc);
+                if let Some(user_id) =
+                    self.legacy_disconnect_tail_user(ssrc, elapsed_nanos, first_tick, last_tick)
+                {
+                    self.timeline
+                        .post_disconnect_tail_recovery_users
+                        .insert(user_id);
+                } else {
+                    self.timeline.unresolved_ssrcs.insert(ssrc);
+                }
             }
         }
         Ok(())
@@ -445,16 +484,45 @@ impl MappingBuilder {
             .push(interval);
     }
 
+    fn legacy_disconnect_tail_user(
+        &self,
+        ssrc: u32,
+        abandonment_nanos: u64,
+        first_tick: u64,
+        last_tick: u64,
+    ) -> Option<u64> {
+        let Some(retired) = self.retired.get(&ssrc) else {
+            return None;
+        };
+        let Some(first_frame_nanos) = last_tick
+            .checked_sub(first_tick)
+            .and_then(|tick_span| tick_span.checked_mul(nanos_per_tick()))
+            .and_then(|tick_span_nanos| abandonment_nanos.checked_sub(tick_span_nanos))
+        else {
+            return None;
+        };
+        (retired.disconnected_at_nanos <= first_frame_nanos
+            && first_frame_nanos < retired.expires_at_nanos)
+            .then_some(retired.interval.user_id)
+    }
+
     fn finish(mut self) -> MappingTimeline {
-        for (ssrc, interval) in self.current {
+        for (ssrc, interval) in std::mem::take(&mut self.current) {
             self.timeline
                 .intervals
                 .entry(ssrc)
                 .or_default()
                 .push(interval);
         }
+        for (ssrc, retired) in std::mem::take(&mut self.retired) {
+            self.close(ssrc, retired.interval, retired.expires_at_nanos);
+        }
         self.timeline
     }
+}
+
+const fn nanos_per_tick() -> u64 {
+    1_000_000_000 * SAMPLES_PER_TICK / SAMPLE_RATE as u64
 }
 
 fn require_event_format(format: u16, line: usize, path: &Path) -> Result<()> {
@@ -801,6 +869,19 @@ mod tests {
     }
 
     #[test]
+    fn recovery_includes_a_legacy_post_disconnect_transport_tail() {
+        let directory = fixture("disconnect-tail", &[(11, 100)]);
+        write_disconnect_tail_journals(&directory);
+
+        run(&directory, &[]).unwrap();
+
+        let manifest = TrackManifest::read(&directory.join(TRACK_MANIFEST_FILE_NAME)).unwrap();
+        assert_eq!(manifest.tracks[0].state, TrackState::Complete);
+        assert_eq!(manifest.tracks[0].length_samples, 12 * SAMPLES_PER_TICK);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn healthy_tracks_are_selected_only_when_named_explicitly() {
         let manifest = TrackManifest::new(
             "session-test".to_owned(),
@@ -915,27 +996,27 @@ mod tests {
     }
 
     #[test]
-    fn mapping_timeline_revokes_departed_users_and_resolves_late_evidence() {
+    fn mapping_timeline_bounds_departed_user_and_resolves_late_evidence() {
         let directory = test_directory("mapping-timeline");
         let path = directory.join(EVENT_JOURNAL_FILE_NAME);
         let mut events = Vec::new();
         write_event(
             &mut events,
-            &SessionEvent::speaker_mapping(100, 500, Some("11".to_owned()), 1),
+            &SessionEvent::speaker_mapping(100_000_000, 500, Some("11".to_owned()), 1),
         )
         .unwrap();
         write_event(
             &mut events,
-            &SessionEvent::user_disconnected(200, "11".to_owned()),
+            &SessionEvent::user_disconnected(200_000_000, "11".to_owned()),
         )
         .unwrap();
         write_event(
             &mut events,
             &SessionEvent::unresolved_ssrc_abandoned(
-                250,
+                5_400_000_000,
                 500,
-                10,
                 20,
+                270,
                 11,
                 10_560,
                 "age_limit".to_owned(),
@@ -944,21 +1025,180 @@ mod tests {
         .unwrap();
         write_event(
             &mut events,
-            &SessionEvent::speaker_mapping(300, 500, Some("22".to_owned()), 1),
+            &SessionEvent::speaker_mapping(5_500_000_000, 500, Some("22".to_owned()), 1),
         )
         .unwrap();
         fs::write(&path, events).unwrap();
 
         let timeline = MappingTimeline::read(&path).unwrap();
 
-        assert_eq!(timeline.user_at(500, 50), Some(11));
-        assert_eq!(timeline.user_at(500, 199), Some(11));
-        // Frames retained after the disconnect and before late mapping belong
+        assert_eq!(timeline.user_at(500, 50_000_000), Some(11));
+        assert_eq!(timeline.user_at(500, 299_999_999), Some(11));
+        // Once grace expires, frames retained pending the late mapping belong
         // to the replacement user, matching the live pending route.
-        assert_eq!(timeline.user_at(500, 200), Some(22));
-        assert_eq!(timeline.user_at(500, 350), Some(22));
+        assert_eq!(timeline.user_at(500, 300_000_000), Some(22));
+        assert_eq!(timeline.user_at(500, 5_600_000_000), Some(22));
         assert!(timeline.unresolved_ssrcs().is_empty());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mapping_timeline_attributes_only_the_bounded_disconnect_tail() {
+        let directory = test_directory("bounded-disconnect-tail");
+        let path = directory.join(EVENT_JOURNAL_FILE_NAME);
+        let mut events = Vec::new();
+        write_event(
+            &mut events,
+            &SessionEvent::speaker_mapping(
+                1_022_637_423,
+                8_573,
+                Some("220001681423859714".to_owned()),
+                1,
+            ),
+        )
+        .unwrap();
+        write_event(
+            &mut events,
+            &SessionEvent::user_disconnected(11_456_458_886_941, "220001681423859714".to_owned()),
+        )
+        .unwrap();
+        write_event(
+            &mut events,
+            &SessionEvent::unresolved_ssrc_abandoned(
+                11_461_463_096_571,
+                8_573,
+                572_771,
+                573_021,
+                3,
+                2_880,
+                "age_limit".to_owned(),
+            ),
+        )
+        .unwrap();
+        fs::write(&path, events).unwrap();
+
+        let timeline = MappingTimeline::read(&path).unwrap();
+
+        assert_eq!(
+            timeline.user_at(8_573, 11_456_463_096_571),
+            Some(220001681423859714)
+        );
+        assert_eq!(
+            timeline.user_at(8_573, 11_456_503_096_571),
+            Some(220001681423859714)
+        );
+        assert_eq!(
+            timeline.user_at(8_573, 11_456_558_886_940),
+            Some(220001681423859714)
+        );
+        assert_eq!(timeline.user_at(8_573, 11_456_558_886_941), None);
+        assert!(timeline.unresolved_ssrcs().is_empty());
+        assert_eq!(
+            timeline.post_disconnect_tail_recovery_users(),
+            &HashSet::from([220001681423859714])
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mapping_timeline_keeps_never_mapped_abandonment_unresolved() {
+        let directory = test_directory("never-mapped-abandonment");
+        let path = directory.join(EVENT_JOURNAL_FILE_NAME);
+        let mut events = Vec::new();
+        write_event(
+            &mut events,
+            &SessionEvent::unresolved_ssrc_abandoned(
+                6_000_000_000,
+                500,
+                50,
+                300,
+                1,
+                960,
+                "age_limit".to_owned(),
+            ),
+        )
+        .unwrap();
+        fs::write(&path, events).unwrap();
+
+        let timeline = MappingTimeline::read(&path).unwrap();
+
+        assert_eq!(timeline.user_at(500, 1_000_000_000), None);
+        assert_eq!(timeline.unresolved_ssrcs(), &HashSet::from([500]));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mapping_timeline_new_mapping_closes_retired_owner_immediately() {
+        let directory = test_directory("disconnect-remapping");
+        let path = directory.join(EVENT_JOURNAL_FILE_NAME);
+        let mut events = Vec::new();
+        write_event(
+            &mut events,
+            &SessionEvent::speaker_mapping(100_000_000, 500, Some("11".to_owned()), 1),
+        )
+        .unwrap();
+        write_event(
+            &mut events,
+            &SessionEvent::user_disconnected(1_000_000_000, "11".to_owned()),
+        )
+        .unwrap();
+        write_event(
+            &mut events,
+            &SessionEvent::speaker_mapping(1_050_000_000, 500, Some("22".to_owned()), 1),
+        )
+        .unwrap();
+        fs::write(&path, events).unwrap();
+
+        let timeline = MappingTimeline::read(&path).unwrap();
+
+        assert_eq!(timeline.user_at(500, 1_049_999_999), Some(11));
+        assert_eq!(timeline.user_at(500, 1_050_000_000), Some(22));
+        assert_eq!(timeline.user_at(500, 1_200_000_000), Some(22));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn write_disconnect_tail_journals(directory: &Path) {
+        let mut playout_bytes = Vec::new();
+        playout::write_file_header(&mut playout_bytes).unwrap();
+        for tick in [10, 11] {
+            playout::write_record(
+                &mut playout_bytes,
+                &PlayoutRecord {
+                    tick,
+                    ssrc: 100,
+                    decision: PlayoutDecision::Loss,
+                    decoded_samples: SAMPLES_PER_TICK as u32,
+                },
+            )
+            .unwrap();
+        }
+        fs::write(directory.join(PLAYOUT_JOURNAL_FILE_NAME), playout_bytes).unwrap();
+
+        let mut event_bytes = Vec::new();
+        write_event(
+            &mut event_bytes,
+            &SessionEvent::speaker_mapping(1_000_000, 100, Some("11".to_owned()), 1),
+        )
+        .unwrap();
+        write_event(
+            &mut event_bytes,
+            &SessionEvent::user_disconnected(205_000_000, "11".to_owned()),
+        )
+        .unwrap();
+        write_event(
+            &mut event_bytes,
+            &SessionEvent::unresolved_ssrc_abandoned(
+                5_220_000_000,
+                100,
+                11,
+                261,
+                1,
+                SAMPLES_PER_TICK,
+                "age_limit".to_owned(),
+            ),
+        )
+        .unwrap();
+        fs::write(directory.join(EVENT_JOURNAL_FILE_NAME), event_bytes).unwrap();
     }
 
     fn fixture(label: &str, users: &[(u64, u32)]) -> PathBuf {

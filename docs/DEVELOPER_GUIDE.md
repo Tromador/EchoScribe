@@ -388,8 +388,12 @@ expire a silent unresolved SSRC even if it sends no further frames.
 
 When a late mapping identifies an abandoned SSRC, the logical user track is
 poisoned. Later PCM from a replacement SSRC cannot make the same user appear
-healthy after known missing audio. Disconnect evidence revokes all current
-SSRC mappings for the user while preserving display identity for reconnection.
+healthy after known missing audio. Disconnect evidence retires each positively
+mapped SSRC into a 100 ms half-open grace interval. Frames on that exact SSRC
+before the deadline remain attributed to the departed user; positive mapping
+evidence for the SSRC ends retirement immediately, and frames at or after the
+deadline return to ordinary unresolved handling. Display identity remains
+available for reconnection.
 
 ### 9.5 Diagnostic WAV
 
@@ -472,6 +476,15 @@ merges every selected user's SSRCs into one aligned FLAC. It records started and
 completed checkpoints per user, publishes recovered files through the normal
 `.part` lifecycle, updates `tracks.json`, and deliberately remains in
 `awaiting_operator`.
+
+Replay derives the same 100 ms retired-SSRC interval from durable positive
+mapping and disconnect evidence. For journals produced before this rule,
+abandonment evidence is treated as a retired transport tail only when its tick
+span and event timestamp place the first discarded frame inside that interval.
+Every decoded replay frame must still fall within an attributable interval;
+later frames remain unresolved rather than inheriting historical ownership. A
+legacy tail also requires durable successful routine-track recovery for its
+attributed user, because the originally published live track omitted that PCM.
 
 Recording continuation independently validates:
 

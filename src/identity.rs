@@ -11,6 +11,7 @@ use crate::diagnostics::DecodedFrame;
 pub(crate) const MAX_PENDING_TICKS: u64 = 250;
 pub(crate) const MAX_PENDING_SAMPLES_PER_SSRC: usize = 96_000;
 pub(crate) const MAX_CONCURRENT_PENDING_SSRCS: usize = 32;
+pub(crate) const POST_DISCONNECT_GRACE_NANOS: u64 = 100_000_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Discord naming evidence observed from the gateway.
@@ -104,11 +105,18 @@ struct PendingContinuity {
     frames: VecDeque<DecodedFrame>,
 }
 
+#[derive(Clone, Copy)]
+struct RetiredMapping {
+    discord_user_id: u64,
+    expires_at_nanos: u64,
+}
+
 /// Stateful SSRC-to-user router for one recording session.
 pub(crate) struct IdentityRouter {
     known_participants: HashSet<u64>,
     observed_users: HashSet<u64>,
     mappings: HashMap<u32, u64>,
+    retired_mappings: HashMap<u32, RetiredMapping>,
     identities: HashMap<u64, UserIdentity>,
     pending: HashMap<u32, PendingContinuity>,
     abandoned_ssrcs: HashMap<u32, UnresolvedSsrcAbandonment>,
@@ -121,6 +129,7 @@ impl IdentityRouter {
             known_participants: known_participants.into_iter().collect(),
             observed_users: HashSet::new(),
             mappings: HashMap::new(),
+            retired_mappings: HashMap::new(),
             identities: HashMap::new(),
             pending: HashMap::new(),
             abandoned_ssrcs: HashMap::new(),
@@ -146,6 +155,9 @@ impl IdentityRouter {
         };
 
         let mut actions = self.note_user(discord_user_id);
+        // Positive evidence always supersedes bounded historical attribution,
+        // whether it confirms the same user or assigns a replacement user.
+        self.retired_mappings.remove(&ssrc);
         self.mappings.insert(ssrc, discord_user_id);
 
         if let Some(abandonment) = self.abandoned_ssrcs.get(&ssrc).cloned() {
@@ -177,14 +189,34 @@ impl IdentityRouter {
         actions
     }
 
-    pub(crate) fn observe_disconnect(&mut self, discord_user_id: u64) {
-        // Keep naming evidence for reconnection, but require fresh transport
-        // mapping evidence before routing more PCM.
-        self.mappings
-            .retain(|_, mapped_user_id| *mapped_user_id != discord_user_id);
+    pub(crate) fn observe_disconnect(&mut self, discord_user_id: u64, elapsed_nanos: u64) {
+        // Gateway membership can lead the voice transport by a few frames.
+        // Preserve only exact, positively established SSRC ownership, and only
+        // until the short deadline or contradictory mapping evidence.
+        let expires_at_nanos = elapsed_nanos.saturating_add(POST_DISCONNECT_GRACE_NANOS);
+        let ssrcs = self
+            .mappings
+            .iter()
+            .filter_map(|(ssrc, mapped_user_id)| {
+                (*mapped_user_id == discord_user_id).then_some(*ssrc)
+            })
+            .collect::<Vec<_>>();
+        for ssrc in ssrcs {
+            self.mappings.remove(&ssrc);
+            self.retired_mappings.insert(
+                ssrc,
+                RetiredMapping {
+                    discord_user_id,
+                    expires_at_nanos,
+                },
+            );
+        }
     }
 
     pub(crate) fn advance_tick(&mut self, tick: u64, elapsed_nanos: u64) -> Vec<RoutingAction> {
+        self.retired_mappings
+            .retain(|_, mapping| elapsed_nanos < mapping.expires_at_nanos);
+
         // Global expiry prevents a silent unresolved SSRC retaining its last
         // frame indefinitely while other voice activity continues.
         let mut expired = self
@@ -227,6 +259,21 @@ impl IdentityRouter {
                 actions.push(RoutingAction::Frame(self.resolve(discord_user_id, frame)));
             }
             return actions;
+        }
+
+        if let Some(retired) = self.retired_mappings.get(&frame.ssrc).copied() {
+            if frame.elapsed_nanos < retired.expires_at_nanos {
+                let mut actions = self.note_user(retired.discord_user_id);
+                if !self.abandoned_users.contains(&retired.discord_user_id)
+                    && !self.abandoned_ssrcs.contains_key(&frame.ssrc)
+                {
+                    actions.push(RoutingAction::Frame(
+                        self.resolve(retired.discord_user_id, frame),
+                    ));
+                }
+                return actions;
+            }
+            self.retired_mappings.remove(&frame.ssrc);
         }
 
         if self.abandoned_ssrcs.contains_key(&frame.ssrc) {
@@ -508,7 +555,7 @@ mod tests {
             username: "eleven".into(),
         });
         router.observe_mapping(100, Some(11));
-        router.observe_disconnect(11);
+        router.observe_disconnect(11, 0);
 
         assert!(router.route_frame(frame(10, 100, 960)).is_empty());
         let actions = router.observe_mapping(100, Some(22));
@@ -528,6 +575,81 @@ mod tests {
             panic!("expected reconnected user frame");
         };
         assert_eq!(frame.display_name, "Eleven");
+    }
+
+    #[test]
+    fn bounded_frames_after_disconnect_route_to_previous_user() {
+        let mut router = IdentityRouter::new([11]);
+        router.observe_mapping(100, Some(11));
+        let actions = router.route_frame(frame(100, 100, 960));
+        assert!(matches!(
+            actions.as_slice(),
+            [RoutingAction::Frame(frame)] if frame.discord_user_id == 11
+        ));
+
+        router.observe_disconnect(11, 2_005_000_000);
+        let tail = [101, 102, 103]
+            .into_iter()
+            .flat_map(|tick| router.route_frame(frame(tick, 100, 960)))
+            .collect::<Vec<_>>();
+
+        assert_eq!(tail.len(), 3);
+        assert!(tail.iter().all(|action| matches!(
+            action,
+            RoutingAction::Frame(frame) if frame.discord_user_id == 11
+        )));
+        assert!(
+            router
+                .advance_tick(103 + MAX_PENDING_TICKS, 10_000_000_000)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn never_mapped_ssrc_still_expires_unresolved() {
+        let mut router = IdentityRouter::new([11]);
+        assert!(router.route_frame(frame(10, 999, 960)).is_empty());
+
+        let actions = router.advance_tick(10 + MAX_PENDING_TICKS, 5_200_000_000);
+
+        assert!(matches!(
+            actions.as_slice(),
+            [RoutingAction::UnresolvedSsrcAbandoned(abandonment)]
+                if abandonment.ssrc == 999
+                    && abandonment.reason == AbandonmentReason::AgeLimit
+        ));
+    }
+
+    #[test]
+    fn new_mapping_replaces_post_disconnect_attribution() {
+        let mut router = IdentityRouter::new([11, 22]);
+        router.observe_mapping(100, Some(11));
+        router.observe_disconnect(11, 2_005_000_000);
+
+        router.observe_mapping(100, Some(22));
+        let actions = router.route_frame(frame(101, 100, 960));
+
+        assert!(matches!(
+            actions.as_slice(),
+            [RoutingAction::Frame(frame)] if frame.discord_user_id == 22
+        ));
+    }
+
+    #[test]
+    fn disconnected_mapping_does_not_own_late_frames_indefinitely() {
+        let mut router = IdentityRouter::new([11]);
+        router.observe_mapping(100, Some(11));
+        router.route_frame(frame(100, 100, 960));
+        router.observe_disconnect(11, 2_005_000_000);
+
+        assert!(router.route_frame(frame(106, 100, 960)).is_empty());
+        let actions = router.advance_tick(106 + MAX_PENDING_TICKS, 10_000_000_000);
+
+        assert!(matches!(
+            actions.as_slice(),
+            [RoutingAction::UnresolvedSsrcAbandoned(abandonment)]
+                if abandonment.ssrc == 100
+        ));
     }
 
     #[test]

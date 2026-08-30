@@ -108,6 +108,22 @@ pub(crate) fn run_with_lease(
                 .join(", ")
         );
     }
+    let mut missing_tail_recoveries = timeline
+        .post_disconnect_tail_recovery_users()
+        .difference(&recovery.completed_users)
+        .copied()
+        .collect::<Vec<_>>();
+    missing_tail_recoveries.sort_unstable();
+    if !missing_tail_recoveries.is_empty() {
+        bail!(
+            "post-disconnect transport-tail attribution requires successful routine track recovery for Discord users {}",
+            missing_tail_recoveries
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 
     let mut replay_users = HashSet::new();
     let mut unattributed_ssrcs = HashSet::new();
@@ -572,6 +588,92 @@ mod tests {
             WorkflowState::AwaitingOperator
         );
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn continuation_accepts_recovered_post_disconnect_transport_tail() {
+        let directory = fixture("disconnect-tail");
+        write_disconnect_tail_journals(&directory);
+        routine_recovery::run(&directory, &[]).unwrap();
+
+        run(&directory).unwrap();
+
+        assert_eq!(
+            SessionStore::load(&directory).unwrap().record().state,
+            WorkflowState::ReadyForTranscription
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn continuation_requires_recovery_of_the_legacy_tail_owner() {
+        let directory = fixture("unrecovered-disconnect-tail");
+        routine_recovery::run(&directory, &[]).unwrap();
+        clear_recovery_checkpoints(&directory);
+        write_disconnect_tail_journals(&directory);
+
+        let error = run(&directory).unwrap_err();
+
+        assert!(error.to_string().contains(
+            "post-disconnect transport-tail attribution requires successful routine track recovery for Discord users 11"
+        ));
+        assert_eq!(
+            SessionStore::load(&directory).unwrap().record().state,
+            WorkflowState::AwaitingOperator
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn clear_recovery_checkpoints(directory: &Path) {
+        let path = directory.join("session.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["checkpoints"] = serde_json::Value::Array(Vec::new());
+        fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    }
+
+    fn write_disconnect_tail_journals(directory: &Path) {
+        let mut playout_bytes = Vec::new();
+        playout::write_file_header(&mut playout_bytes).unwrap();
+        for tick in [10, 11] {
+            playout::write_record(
+                &mut playout_bytes,
+                &PlayoutRecord {
+                    tick,
+                    ssrc: 100,
+                    decision: PlayoutDecision::Loss,
+                    decoded_samples: SAMPLES_PER_TICK as u32,
+                },
+            )
+            .unwrap();
+        }
+        fs::write(directory.join(PLAYOUT_JOURNAL_FILE_NAME), playout_bytes).unwrap();
+
+        let mut event_bytes = Vec::new();
+        write_event(
+            &mut event_bytes,
+            &SessionEvent::speaker_mapping(1_000_000, 100, Some("11".to_owned()), 1),
+        )
+        .unwrap();
+        write_event(
+            &mut event_bytes,
+            &SessionEvent::user_disconnected(205_000_000, "11".to_owned()),
+        )
+        .unwrap();
+        write_event(
+            &mut event_bytes,
+            &SessionEvent::unresolved_ssrc_abandoned(
+                5_220_000_000,
+                100,
+                11,
+                261,
+                1,
+                SAMPLES_PER_TICK,
+                "age_limit".to_owned(),
+            ),
+        )
+        .unwrap();
+        fs::write(directory.join(EVENT_JOURNAL_FILE_NAME), event_bytes).unwrap();
     }
 
     fn fixture(label: &str) -> std::path::PathBuf {
