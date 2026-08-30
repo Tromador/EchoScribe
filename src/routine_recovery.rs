@@ -39,6 +39,8 @@ const SILENCE_BLOCK_SAMPLES: usize = 4096;
 const SILENCE_BLOCK: [i32; SILENCE_BLOCK_SAMPLES] = [0; SILENCE_BLOCK_SAMPLES];
 pub(crate) const RECOVERY_STARTED_PREFIX: &str = "track_recovery_started_user_";
 pub(crate) const RECOVERY_COMPLETED_PREFIX: &str = "track_recovery_completed_user_";
+pub(crate) const POST_DISCONNECT_TAIL_RECOVERY_COMPLETED_PREFIX: &str =
+    "post_disconnect_tail_recovery_completed_user_";
 
 /// Recover all incomplete tracks, or exactly the explicitly named users.
 pub(crate) fn run(session_directory: &Path, requested_users: &[u64]) -> Result<()> {
@@ -82,32 +84,37 @@ pub(crate) fn run(session_directory: &Path, requested_users: &[u64]) -> Result<(
             .map(|user_id| format!("{RECOVERY_STARTED_PREFIX}{user_id}")),
     )?;
 
-    let result = recover_selected(
+    let tail_recovered_users = match recover_selected(
         &session_directory,
         &session.record().files,
         &mut manifest,
         &targets,
-    );
-    if let Err(error) = result {
-        let message = format!(
-            "routine track recovery for Discord users {} failed: {error:#}",
-            display_user_ids(&targets)
-        );
-        if let Err(record_error) =
-            session.record_failure(unix_millis_now()?, "track_recovery", &message)
-        {
-            return Err(anyhow!(
-                "{message}; additionally failed to record that recovery failure: {record_error}"
-            ));
+    ) {
+        Ok(users) => users,
+        Err(error) => {
+            let message = format!(
+                "routine track recovery for Discord users {} failed: {error:#}",
+                display_user_ids(&targets)
+            );
+            if let Err(record_error) =
+                session.record_failure(unix_millis_now()?, "track_recovery", &message)
+            {
+                return Err(anyhow!(
+                    "{message}; additionally failed to record that recovery failure: {record_error}"
+                ));
+            }
+            return Err(anyhow!(message));
         }
-        return Err(anyhow!(message));
-    }
+    };
 
     if let Err(error) = session.record_checkpoints(
         unix_millis_now()?,
         targets
             .iter()
-            .map(|user_id| format!("{RECOVERY_COMPLETED_PREFIX}{user_id}")),
+            .map(|user_id| format!("{RECOVERY_COMPLETED_PREFIX}{user_id}"))
+            .chain(tail_recovered_users.iter().map(|user_id| {
+                format!("{POST_DISCONNECT_TAIL_RECOVERY_COMPLETED_PREFIX}{user_id}")
+            })),
     ) {
         let message = format!(
             "recovered routine tracks for Discord users {}, but failed to record the durable recovery result: {error}",
@@ -168,9 +175,15 @@ fn recover_selected(
     files: &SessionFiles,
     manifest: &mut TrackManifest,
     targets: &[u64],
-) -> Result<()> {
+) -> Result<Vec<u64>> {
     let timeline = MappingTimeline::read(&session_directory.join(&files.events.path))?;
     let target_set = targets.iter().copied().collect::<HashSet<_>>();
+    let mut tail_recovered_users = timeline
+        .post_disconnect_tail_recovery_users()
+        .intersection(&target_set)
+        .copied()
+        .collect::<Vec<_>>();
+    tail_recovered_users.sort_unstable();
     let track_directory = session_directory.join(TRACK_DIRECTORY_NAME);
     fs::create_dir_all(&track_directory)?;
     let mut output = RecoveredTracks::new(&track_directory, target_set);
@@ -194,7 +207,7 @@ fn recover_selected(
 
     let recovered = output.finalize(targets)?;
     publish_recovered_tracks(session_directory, manifest, recovered)?;
-    Ok(())
+    Ok(tail_recovered_users)
 }
 
 fn publish_recovered_tracks(
@@ -803,6 +816,11 @@ mod tests {
                 .iter()
                 .any(|checkpoint| { checkpoint.stage == format!("{RECOVERY_COMPLETED_PREFIX}11") })
         );
+        assert!(session.record().checkpoints.iter().all(|checkpoint| {
+            !checkpoint
+                .stage
+                .starts_with(POST_DISCONNECT_TAIL_RECOVERY_COMPLETED_PREFIX)
+        }));
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -878,6 +896,10 @@ mod tests {
         let manifest = TrackManifest::read(&directory.join(TRACK_MANIFEST_FILE_NAME)).unwrap();
         assert_eq!(manifest.tracks[0].state, TrackState::Complete);
         assert_eq!(manifest.tracks[0].length_samples, 12 * SAMPLES_PER_TICK);
+        let session = SessionStore::load(&directory).unwrap();
+        assert!(session.record().checkpoints.iter().any(|checkpoint| {
+            checkpoint.stage == format!("{POST_DISCONNECT_TAIL_RECOVERY_COMPLETED_PREFIX}11")
+        }));
         fs::remove_dir_all(directory).unwrap();
     }
 

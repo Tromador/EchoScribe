@@ -485,6 +485,10 @@ Every decoded replay frame must still fall within an attributable interval;
 later frames remain unresolved rather than inheriting historical ownership. A
 legacy tail also requires durable successful routine-track recovery for its
 attributed user, because the originally published live track omitted that PCM.
+Tail-aware recovery records
+`post_disconnect_tail_recovery_completed_user_<id>` only after publishing the
+rebuilt track. Continuation requires this specific checkpoint; an older generic
+`track_recovery_completed_user_<id>` does not prove that the tail was included.
 
 Recording continuation independently validates:
 

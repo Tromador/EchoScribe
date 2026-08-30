@@ -17,7 +17,10 @@ use crate::{
     operation_lease::SessionOperationLease,
     participants::ParticipantContext,
     recover,
-    routine_recovery::{MappingTimeline, RECOVERY_COMPLETED_PREFIX, RECOVERY_STARTED_PREFIX},
+    routine_recovery::{
+        MappingTimeline, POST_DISCONNECT_TAIL_RECOVERY_COMPLETED_PREFIX, RECOVERY_COMPLETED_PREFIX,
+        RECOVERY_STARTED_PREFIX,
+    },
     session::{
         FailureRecord, PREVIOUS_SESSION_FORMAT_VERSION, RECORDING_SESSION_FORMAT_VERSION,
         SessionStore, WorkflowState,
@@ -110,7 +113,7 @@ pub(crate) fn run_with_lease(
     }
     let mut missing_tail_recoveries = timeline
         .post_disconnect_tail_recovery_users()
-        .difference(&recovery.completed_users)
+        .difference(&recovery.post_disconnect_tail_completed_users)
         .copied()
         .collect::<Vec<_>>();
     missing_tail_recoveries.sort_unstable();
@@ -213,6 +216,7 @@ pub(crate) fn run_with_lease(
 struct RecoveryEvidence {
     started_users: HashSet<u64>,
     completed_users: HashSet<u64>,
+    post_disconnect_tail_completed_users: HashSet<u64>,
 }
 
 impl RecoveryEvidence {
@@ -225,6 +229,14 @@ impl RecoveryEvidence {
             if let Some(value) = checkpoint.stage.strip_prefix(RECOVERY_COMPLETED_PREFIX) {
                 evidence
                     .completed_users
+                    .insert(parse_checkpoint_user(value)?);
+            }
+            if let Some(value) = checkpoint
+                .stage
+                .strip_prefix(POST_DISCONNECT_TAIL_RECOVERY_COMPLETED_PREFIX)
+            {
+                evidence
+                    .post_disconnect_tail_completed_users
                     .insert(parse_checkpoint_user(value)?);
             }
         }
@@ -606,10 +618,12 @@ mod tests {
     }
 
     #[test]
-    fn continuation_requires_recovery_of_the_legacy_tail_owner() {
-        let directory = fixture("unrecovered-disconnect-tail");
+    fn generic_recovery_checkpoint_does_not_satisfy_legacy_tail_recovery() {
+        let directory = fixture("generic-recovery-before-disconnect-tail");
+        // This recovery predates tail-aware replay: its FLAC and generic
+        // checkpoint cannot prove that the subsequently recognised tail was
+        // included.
         routine_recovery::run(&directory, &[]).unwrap();
-        clear_recovery_checkpoints(&directory);
         write_disconnect_tail_journals(&directory);
 
         let error = run(&directory).unwrap_err();
@@ -622,14 +636,6 @@ mod tests {
             WorkflowState::AwaitingOperator
         );
         fs::remove_dir_all(directory).unwrap();
-    }
-
-    fn clear_recovery_checkpoints(directory: &Path) {
-        let path = directory.join("session.json");
-        let mut record: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        record["checkpoints"] = serde_json::Value::Array(Vec::new());
-        fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
     }
 
     fn write_disconnect_tail_journals(directory: &Path) {
