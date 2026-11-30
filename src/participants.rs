@@ -160,6 +160,9 @@ impl ParticipantContext {
         let mut participants = HashMap::with_capacity(file.participants.len());
         for (user_id, participant) in file.participants {
             let discord_user_id = parse_discord_user_id(&user_id)?;
+            if participants.contains_key(&discord_user_id) {
+                bail!("duplicate numeric Discord user ID {discord_user_id}");
+            }
             let character = validate_optional_text(&user_id, "character", participant.character)?;
             participants.insert(
                 discord_user_id,
@@ -194,6 +197,9 @@ impl ParticipantContext {
         let mut participants = HashMap::with_capacity(file.participants.len());
         for (user_id, participant) in file.participants {
             let discord_user_id = parse_discord_user_id(&user_id)?;
+            if participants.contains_key(&discord_user_id) {
+                bail!("duplicate numeric Discord user ID {discord_user_id}");
+            }
             let name = validate_optional_text(&user_id, "name", participant.name)?;
             let role = validate_required_text(&user_id, "role", participant.role)?;
             participants.insert(
@@ -491,6 +497,28 @@ mod tests {
         .expect("invalid Discord ID should fail");
 
         assert!(format!("{error:#}").contains("must be an unsigned Discord user ID"));
+    }
+
+    #[test]
+    fn rejects_duplicate_numeric_discord_user_ids_in_both_formats() {
+        for version in [1, 2] {
+            for alias in ["011", "+11"] {
+                for transcribe in [true, false] {
+                    let text = format!(
+                        "version = {version}\n[participants.\"11\"]\ntranscribe = false\n\
+                         [participants.\"{alias}\"]\ntranscribe = {transcribe}\n"
+                    );
+                    let error =
+                        ParticipantContext::from_toml(&text, Path::new("participants.toml"))
+                            .unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("duplicate numeric Discord user ID 11")
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! never invoked automatically by the normal recording path.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Seek, SeekFrom, Write},
     path::Path,
@@ -327,9 +327,7 @@ fn replay_paths(
             continue;
         }
 
-        let decoder = decoders
-            .entry(record.ssrc)
-            .or_insert(RecoveryDecoder::new()?);
+        let decoder = decoder_for_ssrc(&mut decoders, record.ssrc, RecoveryDecoder::new)?;
         let (samples, elapsed_nanos) = match record.decision {
             PlayoutDecision::Loss => {
                 // Decode loss through the same stateful Opus decoder so packet
@@ -712,6 +710,17 @@ fn opus_payload(
         })
 }
 
+fn decoder_for_ssrc(
+    decoders: &mut HashMap<u32, RecoveryDecoder>,
+    ssrc: u32,
+    create: impl FnOnce() -> Result<RecoveryDecoder>,
+) -> Result<&mut RecoveryDecoder> {
+    match decoders.entry(ssrc) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(entry) => Ok(entry.insert(create()?)),
+    }
+}
+
 impl RecoveryDecoder {
     fn new() -> Result<Self> {
         Ok(Self {
@@ -806,6 +815,31 @@ mod tests {
         assert_eq!(next_decode_capacity(3_840), 5_760);
         assert_eq!(next_decode_capacity(5_760), 11_520);
         assert_eq!(next_decode_capacity(11_520), 11_520);
+    }
+
+    #[test]
+    fn replay_constructs_decoders_only_for_new_ssrcs() {
+        let mut decoders = HashMap::new();
+        let decoder = decoder_for_ssrc(&mut decoders, 100, RecoveryDecoder::new).unwrap();
+        decoder.decode_capacity = 5_760;
+
+        let reused = decoder_for_ssrc(&mut decoders, 100, || {
+            panic!("existing SSRC must not construct a decoder")
+        })
+        .unwrap();
+        assert_eq!(reused.decode_capacity, 5_760);
+
+        let other = decoder_for_ssrc(&mut decoders, 200, RecoveryDecoder::new).unwrap();
+        assert_eq!(other.decode_capacity, INITIAL_DECODE_CAPACITY);
+        assert_eq!(decoders.len(), 2);
+
+        let error = decoder_for_ssrc(&mut decoders, 300, || {
+            Err(anyhow!("decoder creation failed"))
+        })
+        .err()
+        .expect("decoder construction failure must propagate");
+        assert_eq!(error.to_string(), "decoder creation failed");
+        assert!(!decoders.contains_key(&300));
     }
 
     #[test]

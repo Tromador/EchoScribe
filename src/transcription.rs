@@ -286,9 +286,7 @@ impl WorkerProcess for SystemWorker {
             .args(lexical_threshold_worker_arguments(
                 invocation.settings.lexical_no_speech_threshold,
             ));
-        for hotword in &invocation.settings.hotwords {
-            command.arg("--hotword").arg(hotword);
-        }
+        append_hotword_arguments(&mut command, &invocation.settings.hotwords);
 
         let status = command.status().with_context(|| {
             format!(
@@ -316,6 +314,12 @@ fn lexical_threshold_worker_arguments(threshold: f64) -> [OsString; 2] {
         OsString::from("--lexical-no-speech-threshold"),
         OsString::from(threshold.to_string()),
     ]
+}
+
+fn append_hotword_arguments(command: &mut Command, hotwords: &[String]) {
+    for hotword in hotwords {
+        command.arg(format!("--hotword={hotword}"));
+    }
 }
 
 pub(crate) struct PreparedTranscription {
@@ -2182,6 +2186,26 @@ mod tests {
                 OsString::from("--lexical-no-speech-threshold"),
                 OsString::from("0.75")
             ]
+        );
+    }
+
+    #[test]
+    fn worker_hotword_arguments_preserve_option_shaped_values() {
+        let mut command = Command::new("unused");
+        let hotwords = ["Tiljann", "Circle bard", "--help", "--", "Tiljann"].map(String::from);
+
+        append_hotword_arguments(&mut command, &hotwords);
+
+        assert_eq!(
+            command.get_args().map(OsString::from).collect::<Vec<_>>(),
+            [
+                "--hotword=Tiljann",
+                "--hotword=Circle bard",
+                "--hotword=--help",
+                "--hotword=--",
+                "--hotword=Tiljann",
+            ]
+            .map(OsString::from)
         );
     }
 
