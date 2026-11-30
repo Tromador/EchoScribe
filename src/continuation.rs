@@ -50,16 +50,19 @@ pub(crate) fn run_with_lease(
             session_directory.display()
         )
     })?;
-    if session.record().state != WorkflowState::AwaitingOperator
-        || !matches!(
-            session.record().format,
-            PREVIOUS_SESSION_FORMAT_VERSION | RECORDING_SESSION_FORMAT_VERSION
-        )
-        || session.record().files.results.is_some()
+    if !matches!(
+        session.record().state,
+        WorkflowState::AwaitingOperator
+            | WorkflowState::RecordedClean
+            | WorkflowState::RecordedIncomplete
+    ) || !matches!(
+        session.record().format,
+        PREVIOUS_SESSION_FORMAT_VERSION | RECORDING_SESSION_FORMAT_VERSION
+    ) || session.record().files.results.is_some()
     {
         bail!(
-            "continue <session> requires a format-3 or format-4 awaiting_operator session \
-             without transcription results; found format {} state {}",
+            "continue <session> requires a format-3 or format-4 stopped recording without transcription results; \
+             use explicit recover first for an interrupted recording; found format {} state {}",
             session.record().format,
             session.record().state.as_str(),
         );
@@ -199,10 +202,18 @@ pub(crate) fn run_with_lease(
         );
     }
 
-    validate_historical_failures(session.record().failures.as_slice(), &manifest, &recovery)?;
+    validate_historical_failures(
+        session.record().failures.as_slice(),
+        session.record().files.playout.format,
+        &manifest,
+        &recovery,
+    )?;
     let verified_tracks = verify_tracks::verify_complete_manifest(&session_directory, &manifest)?;
 
     let now = unix_millis_now()?;
+    if session.record().state == WorkflowState::RecordedIncomplete {
+        session.transition(WorkflowState::AwaitingOperator, now)?;
+    }
     session.record_checkpoint(now, "recording_continuation_validated")?;
     if let Err(error) = session.transition(WorkflowState::ReadyForTranscription, now) {
         let message =
@@ -218,18 +229,22 @@ pub(crate) fn run_with_lease(
 }
 
 #[derive(Default)]
-struct RecoveryEvidence {
-    started_users: HashSet<u64>,
-    completed_users: HashSet<u64>,
+pub(crate) struct RecoveryEvidence {
+    pub(crate) started_users: HashSet<u64>,
+    pub(crate) completed_users: HashSet<u64>,
     post_disconnect_tail_completed_users: HashSet<u64>,
 }
 
 impl RecoveryEvidence {
-    fn from_session(session: &SessionStore) -> Result<Self> {
+    pub(crate) fn from_session(session: &SessionStore) -> Result<Self> {
         let mut evidence = Self::default();
         for checkpoint in &session.record().checkpoints {
             if let Some(value) = checkpoint.stage.strip_prefix(RECOVERY_STARTED_PREFIX) {
-                evidence.started_users.insert(parse_checkpoint_user(value)?);
+                let user = parse_checkpoint_user(value)?;
+                evidence.started_users.insert(user);
+                // A subsequent attempt invalidates earlier success evidence.
+                evidence.completed_users.remove(&user);
+                evidence.post_disconnect_tail_completed_users.remove(&user);
             }
             if let Some(value) = checkpoint.stage.strip_prefix(RECOVERY_COMPLETED_PREFIX) {
                 evidence
@@ -269,8 +284,25 @@ impl RecoveryEvidence {
     }
 }
 
+/// Recovery selection and continuation must agree about which historical
+/// faults require a successful rebuild of every derived track.
+pub(crate) fn requires_all_track_recovery(failure: &FailureRecord, playout_format: u16) -> bool {
+    match failure.kind.as_str() {
+        "capture_audio_drop" | "capture_routing_tick_drop" | "recording_interrupted" => true,
+        "capture_queue_drop" => {
+            // Only the historical separate-PCM ingress can establish audio-only
+            // loss from this aggregate. Format 3 combined PCM and playout.
+            playout_format == crate::playout::PREVIOUS_FORMAT_VERSION
+                && legacy_capture_drop_counts(&failure.message)
+                    .is_some_and(|(total, audio)| total == audio && audio > 0)
+        }
+        _ => false,
+    }
+}
+
 fn validate_historical_failures(
     failures: &[FailureRecord],
+    playout_format: u16,
     manifest: &TrackManifest,
     recovery: &RecoveryEvidence,
 ) -> Result<()> {
@@ -278,6 +310,13 @@ fn validate_historical_failures(
     let mut all_tracks_must_be_recovered = false;
 
     for failure in failures {
+        if requires_all_track_recovery(failure, playout_format) {
+            all_tracks_must_be_recovered = true;
+            // Maintenance-only loss with no speaker activity needs no FLAC
+            // reconstruction; the per-track requirement is sufficient.
+            derived_track_fault |= failure.kind != "capture_routing_tick_drop";
+            continue;
+        }
         match failure.kind.as_str() {
             "capture_consumer" | "capture_consumer_task" | "capture_authoritative_drop" => {
                 bail!(
@@ -285,20 +324,10 @@ fn validate_historical_failures(
                     failure.message
                 )
             }
-            "capture_queue_drop" => match legacy_capture_drop_counts(&failure.message) {
-                Some((total, audio)) if total == audio && audio > 0 => {
-                    derived_track_fault = true;
-                    all_tracks_must_be_recovered = true;
-                }
-                _ => bail!(
-                    "capture queue loss may include authoritative records and remains unresolved: {}",
-                    failure.message
-                ),
-            },
-            "capture_audio_drop" => {
-                derived_track_fault = true;
-                all_tracks_must_be_recovered = true;
-            }
+            "capture_queue_drop" => bail!(
+                "capture queue loss may include authoritative records and remains unresolved: {}",
+                failure.message
+            ),
             "live_flac_encoder"
             | "live_flac_queue_full"
             | "live_flac_queue_closed"
@@ -326,7 +355,7 @@ fn validate_historical_failures(
             .collect::<Vec<_>>();
         if !unrecovered.is_empty() {
             bail!(
-                "decoded-audio ingress loss requires recovery of every routine track; missing users {}",
+                "recording recovery requires recovery of every routine track; missing users {}",
                 unrecovered
                     .iter()
                     .map(u64::to_string)
@@ -442,6 +471,44 @@ mod tests {
     }
 
     #[test]
+    fn latest_recovery_attempt_must_have_its_own_success() {
+        let directory = fixture("repeated-recovery");
+        routine_recovery::run(&directory, &[]).unwrap();
+        let mut session = SessionStore::load(&directory).unwrap();
+        session
+            .record_checkpoint(3_000, format!("{RECOVERY_STARTED_PREFIX}11"))
+            .unwrap();
+        let error = run(&directory).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no durable successful result for Discord users 11")
+        );
+        routine_recovery::run(&directory, &[]).unwrap();
+        run(&directory).unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn continuation_validates_stranded_stopped_recording_states() {
+        for state in ["recorded_clean", "recorded_incomplete"] {
+            let directory = fixture(state);
+            routine_recovery::run(&directory, &[]).unwrap();
+            let path = directory.join("session.json");
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            record["state"] = state.into();
+            fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+            run(&directory).unwrap();
+            assert_eq!(
+                SessionStore::load(&directory).unwrap().record().state,
+                WorkflowState::ReadyForTranscription
+            );
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
     fn continue_accepts_a_healthy_recovered_recording() {
         let directory = fixture("healthy-recovered");
         routine_recovery::run(&directory, &[]).unwrap();
@@ -486,6 +553,27 @@ mod tests {
     #[test]
     fn audio_only_capture_loss_requires_every_track_to_be_recovered() {
         let directory = fixture("audio-loss");
+        // A genuine format-2 journal exercises the historical separate-PCM path.
+        let session_path = directory.join("session.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+        record["files"]["playout"]["format"] = playout::PREVIOUS_FORMAT_VERSION.into();
+        fs::write(&session_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        playout::write_file_header(&mut bytes).unwrap();
+        bytes[8..10].copy_from_slice(&playout::PREVIOUS_FORMAT_VERSION.to_le_bytes());
+        playout::write_format_two_record(
+            &mut bytes,
+            &PlayoutRecord {
+                tick: 10,
+                ssrc: 100,
+                decision: PlayoutDecision::Loss,
+                decoded_samples: SAMPLES_PER_TICK as u32,
+                routing: None,
+            },
+        )
+        .unwrap();
+        fs::write(directory.join(PLAYOUT_JOURNAL_FILE_NAME), bytes).unwrap();
         routine_recovery::run(&directory, &[]).unwrap();
         let mut session = SessionStore::load(&directory).unwrap();
         session
@@ -501,6 +589,24 @@ mod tests {
         assert_eq!(
             SessionStore::load(&directory).unwrap().record().state,
             WorkflowState::ReadyForTranscription
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn format_three_aggregate_audio_drop_does_not_prove_authoritative_integrity() {
+        let directory = fixture("combined-audio-loss");
+        routine_recovery::run(&directory, &[]).unwrap();
+        let mut session = SessionStore::load(&directory).unwrap();
+        session.record_failure(
+            3_000, "capture_queue_drop",
+            "capture queue rejected 1 records while full and 0 records after closure, including 1 decoded-audio records",
+        ).unwrap();
+        assert!(
+            run(&directory)
+                .unwrap_err()
+                .to_string()
+                .contains("authoritative records")
         );
         fs::remove_dir_all(directory).unwrap();
     }

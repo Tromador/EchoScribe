@@ -593,7 +593,8 @@ Routine clean shutdown deliberately does not pay for this whole-file pass.
 
 Regenerates routine per-user FLAC from the authoritative journals.
 
-- With no user IDs, it selects every track currently marked incomplete.
+- With no user IDs, it selects incomplete tracks, newly discovered speakers,
+  and tracks still requiring a successful recovery.
 - With IDs, it rebuilds exactly those users, including a currently healthy
   track when explicitly requested.
 
@@ -603,16 +604,27 @@ tracks complete. Repeat recovery after upgrading if the named user was last
 recovered by an older EchoScribe version; that recovery could not include the
 newly recognised tail.
 
-Recovery requires `awaiting_operator`. It writes through the normal
-`.flac.part` to `.flac` publication lifecycle, updates `tracks.json`, records
-durable recovery evidence, and remains in `awaiting_operator`.
+Recovery accepts recording-stage sessions in `recording`, `recorded_clean`,
+`recorded_incomplete`, or `awaiting_operator` without work/results authority.
+It refuses while a recording or other mutating session operation holds the
+exclusive lease. For an interrupted recording with no finalisation checkpoint,
+the original stop time and any missing buffered suffix remain unknown; recovery
+records that interruption durably and requires every routine track to be
+rebuilt before continuation. It can reconstruct missing track manifest entries
+from attributable journal activity, but does not silently replace malformed
+metadata or accept truncated authoritative journals.
 
-It never continues the pipeline automatically.
+Recovery writes through the normal `.flac.part` to `.flac` publication
+lifecycle, updates `tracks.json`, records durable recovery evidence, and leaves
+the session in `awaiting_operator`. It never continues the pipeline
+automatically.
 
 ### 10.6 `echoscribe continue <session>`
 
 Validates recording recovery only. It requires a format-3 or format-4
-`awaiting_operator` session without transcription results.
+`awaiting_operator`, `recorded_clean`, or `recorded_incomplete` session without
+transcription results. For a stranded `recording` state, use explicit
+`recover` first.
 
 The command replays authoritative activity, requires every decoded frame to be
 safely attributable, verifies complete routine tracks, and refuses unresolved
@@ -902,7 +914,8 @@ Read-only `inspect` and `verify` do not take exclusive ownership.
 At shutdown, EchoScribe reports:
 
 - capture queue accepted/consumed records and drops;
-- packet, event, playout, audio, and routing-tick counts;
+- packet, event, playout, audio, and routing-tick counts, including classified
+  ingress drops;
 - capture queue high-water mark;
 - journal checkpoint and storage-sync counts;
 - identity-routing resolutions and abandonments;
@@ -911,8 +924,13 @@ At shutdown, EchoScribe reports:
 - RTP sequence gaps, duplicates, and late/out-of-order packets.
 
 Zero drops and a low high-water mark are healthy evidence. Any authoritative
-queue drop, decoded-audio ingress drop, unresolved identity abandonment, FLAC
+queue drop, routing-maintenance drop, unresolved identity abandonment, FLAC
 queue rejection, or writer failure prevents a clean recording disposition.
+Packet, event and playout loss block continuation even after track recovery.
+Maintenance-only queue loss can be recovered from intact journals by rebuilding
+the routine tracks and explicitly continuing. Historical separate-PCM-only
+ingress loss can likewise be recovered when the durable evidence establishes
+that no authoritative records were lost.
 
 Diagnostic WAV is optional and failure-isolated. Enabling it may help codec or
 alignment investigation, but it is not required for normal recording or

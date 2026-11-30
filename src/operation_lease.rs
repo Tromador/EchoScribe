@@ -1,8 +1,8 @@
-//! Exclusive ownership for offline operations which mutate one session.
+//! Exclusive ownership for recording and offline operations which mutate one session.
 //!
 //! The lock lives in the transcription directory because the Python worker
-//! inherits its handle. It nevertheless protects every offline command which
-//! can publish session authority or a session-declared derived artefact.
+//! inherits its handle. It protects recording, finalisation, and every offline
+//! command which can publish session authority or a declared derived artefact.
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},

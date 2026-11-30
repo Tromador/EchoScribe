@@ -2,7 +2,8 @@
 //!
 //! Recovery replays authoritative journals, applies timestamped transport
 //! identity evidence, and publishes only explicitly selected derived tracks.
-//! It never advances workflow state; `continue` owns that separate decision.
+//! Explicit recovery can reopen an interrupted recording at awaiting_operator;
+//! only `continue` may advance it to transcription.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,15 +25,16 @@ use flac_codec::{
 use crate::{
     alignment::frame_span,
     artifacts::TRACK_DIRECTORY_NAME,
+    continuation::{RecoveryEvidence, requires_all_track_recovery},
     diagnostics::{CHANNELS, DecodedFrame, SAMPLE_RATE, SAMPLES_PER_TICK},
-    identity::POST_DISCONNECT_GRACE_NANOS,
+    identity::{POST_DISCONNECT_GRACE_NANOS, UserIdentity},
     operation_lease::SessionOperationLease,
+    participants::ParticipantContext,
     playout, recover,
     session::{
-        EVENT_FORMAT_VERSION, LEGACY_EVENT_FORMAT_VERSION, SessionEvent, SessionFiles,
-        SessionStore, WorkflowState,
+        EVENT_FORMAT_VERSION, LEGACY_EVENT_FORMAT_VERSION, SessionEvent, SessionFiles, SessionStore,
     },
-    track_manifest::{TrackManifest, TrackState},
+    track_manifest::{TrackDescription, TrackManifest, TrackState},
 };
 
 const BITS_PER_SAMPLE: u32 = 16;
@@ -58,26 +60,38 @@ pub(crate) fn run(session_directory: &Path, requested_users: &[u64]) -> Result<(
             session_directory.display()
         )
     })?;
-    if session.record().state != WorkflowState::AwaitingOperator {
-        bail!(
-            "track recovery requires session state awaiting_operator; found {}",
-            session.record().state.as_str()
-        );
-    }
-
-    let manifest_path = session_directory.join(&session.record().files.tracks.path);
-    let mut manifest = TrackManifest::read(&manifest_path)
-        .with_context(|| format!("failed to read track manifest {}", manifest_path.display()))?;
-    if manifest.session_id != session.record().session_id {
-        bail!(
-            "track manifest session ID {:?} does not match session.json ID {:?}",
-            manifest.session_id,
-            session.record().session_id
-        );
-    }
-
-    let targets = select_targets(&manifest, requested_users)?;
     let attempted_at = unix_millis_now()?;
+    session.prepare_recording_recovery(attempted_at)?;
+
+    let mut manifest = match recovery_manifest(&session_directory, &session) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            let message =
+                format!("routine track recovery cannot discover authoritative tracks: {error:#}");
+            session.record_failure(unix_millis_now()?, "track_recovery", &message)?;
+            return Err(anyhow!(message));
+        }
+    };
+    let evidence = RecoveryEvidence::from_session(&session)?;
+    let rebuild_all =
+        session.record().failures.iter().any(|failure| {
+            requires_all_track_recovery(failure, session.record().files.playout.format)
+        });
+    let mut required_rebuilds = evidence
+        .started_users
+        .difference(&evidence.completed_users)
+        .copied()
+        .collect::<HashSet<_>>();
+    if rebuild_all {
+        required_rebuilds.extend(manifest.tracks.iter().filter_map(|track| {
+            let user_id = track
+                .discord_user_id
+                .parse::<u64>()
+                .expect("validated numeric ID");
+            (!evidence.completed_users.contains(&user_id)).then_some(user_id)
+        }));
+    }
+    let targets = select_targets_with_required(&manifest, requested_users, &required_rebuilds)?;
     session.record_checkpoints(
         attempted_at,
         targets
@@ -132,7 +146,109 @@ pub(crate) fn run(session_directory: &Path, requested_users: &[u64]) -> Result<(
     Ok(())
 }
 
+/// Discover attributable speakers from journals rather than requiring a
+/// previously published derived manifest. Never replace malformed metadata.
+fn recovery_manifest(directory: &Path, session: &SessionStore) -> Result<TrackManifest> {
+    let record = session.record();
+    let path = directory.join(&record.files.tracks.path);
+    let mut manifest = match TrackManifest::read(&path) {
+        Ok(manifest) => manifest,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => TrackManifest::new_with_format(
+            record.files.tracks.format,
+            record.session_id.clone(),
+            Vec::new(),
+        ),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read track manifest {}", path.display()));
+        }
+    };
+    if manifest.session_id != record.session_id || manifest.format != record.files.tracks.format {
+        bail!("track manifest does not match session.json identity or format");
+    }
+    let participants = ParticipantContext::load(&directory.join(&record.files.participants.path))?;
+    if participants.format_version() != record.files.participants.format {
+        bail!("participant snapshot format does not match session.json");
+    }
+    let timeline = MappingTimeline::read_for_session(
+        &directory.join(&record.files.events.path),
+        record.files.playout.format,
+    )?;
+    let mut speakers = HashMap::<u64, HashSet<u32>>::new();
+    let summary = recover::replay_activity_session_files(directory, &record.files, |activity| {
+        if let Some(user) =
+            timeline.resolve(activity.ssrc, activity.elapsed_nanos, activity.routing)?
+        {
+            speakers.entry(user).or_default().insert(activity.ssrc);
+        }
+        Ok(())
+    })?;
+    if summary.truncated_packet_tail
+        || summary.truncated_playout_tail
+        || summary.skipped_undecoded > 0
+    {
+        bail!(
+            "authoritative packet/playout journals are truncated or lack decoded-sample evidence"
+        );
+    }
+    let existing = manifest
+        .tracks
+        .iter()
+        .map(|track| {
+            track
+                .discord_user_id
+                .parse::<u64>()
+                .expect("validated numeric ID")
+        })
+        .collect::<HashSet<_>>();
+    for (user, ssrcs) in speakers {
+        if existing.contains(&user) {
+            continue;
+        }
+        let participant = participants.get(user);
+        let role = participant
+            .map(|p| p.role.clone())
+            .unwrap_or_else(|| participants.default_role().to_owned());
+        let character = participant.and_then(|p| p.character.clone());
+        let display_name = timeline
+            .display_names
+            .get(&user)
+            .cloned()
+            .unwrap_or_else(|| user.to_string());
+        let mut source_ssrcs = ssrcs.into_iter().collect::<Vec<_>>();
+        source_ssrcs.sort_unstable();
+        manifest.tracks.push(TrackDescription::new(
+            user,
+            display_name,
+            role,
+            character,
+            format!("{TRACK_DIRECTORY_NAME}/user-{user}.flac.part"),
+            TrackState::Incomplete,
+            0,
+            source_ssrcs,
+            Some("missing_track_manifest_entry".to_owned()),
+        ));
+    }
+    manifest.tracks.sort_unstable_by_key(|track| {
+        track
+            .discord_user_id
+            .parse::<u64>()
+            .expect("validated numeric ID")
+    });
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
 fn select_targets(manifest: &TrackManifest, requested_users: &[u64]) -> Result<Vec<u64>> {
+    select_targets_with_required(manifest, requested_users, &HashSet::new())
+}
+
+fn select_targets_with_required(
+    manifest: &TrackManifest,
+    requested_users: &[u64],
+    required_rebuilds: &HashSet<u64>,
+) -> Result<Vec<u64>> {
     let available = manifest
         .tracks
         .iter()
@@ -148,7 +264,15 @@ fn select_targets(manifest: &TrackManifest, requested_users: &[u64]) -> Result<V
         manifest
             .tracks
             .iter()
-            .filter(|track| track.state == TrackState::Incomplete)
+            .filter(|track| {
+                track.state == TrackState::Incomplete
+                    || required_rebuilds.contains(
+                        &track
+                            .discord_user_id
+                            .parse::<u64>()
+                            .expect("validated numeric ID"),
+                    )
+            })
             .map(|track| {
                 track
                     .discord_user_id
@@ -345,6 +469,7 @@ pub(crate) struct MappingTimeline {
     ordered: HashMap<u32, Vec<OrderedMapping>>,
     event_count: u64,
     ordered_routing: bool,
+    display_names: HashMap<u64, String>,
     unresolved_ssrcs: HashSet<u32>,
     post_disconnect_tail_recovery_users: HashSet<u64>,
 }
@@ -548,8 +673,29 @@ impl MappingBuilder {
                     );
                 }
             }
-            SessionEvent::UserIdentity { format, .. } => {
+            SessionEvent::UserIdentity {
+                format,
+                user_id,
+                server_display_name,
+                global_display_name,
+                username,
+                ..
+            } => {
                 require_event_format(format, line, path)?;
+                let discord_user_id = parse_user_id(&user_id)?;
+                let identity = UserIdentity {
+                    discord_user_id,
+                    server_display_name,
+                    global_display_name,
+                    username,
+                };
+                self.timeline.display_names.insert(
+                    discord_user_id,
+                    identity
+                        .display_name()
+                        .map(str::to_owned)
+                        .unwrap_or(user_id),
+                );
             }
             SessionEvent::UnresolvedSsrcAbandoned {
                 format,
@@ -860,9 +1006,67 @@ mod tests {
         journal,
         participants::ParticipantContext,
         playout::{self, PlayoutDecision, PlayoutRecord},
-        session::{NewSession, SessionStore, write_event},
+        session::{NewSession, SessionStore, WorkflowState, write_event},
         track_manifest::TrackDescription,
     };
+
+    #[test]
+    fn interrupted_recording_recovers_without_a_track_manifest() {
+        let directory = fixture("interrupted-no-manifest", &[(11, 100), (22, 200)]);
+        let session_path = directory.join("session.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+        record["state"] = "recording".into();
+        record["stopped_at_unix_millis"] = serde_json::Value::Null;
+        fs::write(&session_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+        fs::remove_file(directory.join(TRACK_MANIFEST_FILE_NAME)).unwrap();
+
+        assert!(crate::continuation::run(&directory).is_err());
+        assert_eq!(
+            SessionStore::load(&directory).unwrap().record().state,
+            WorkflowState::Recording
+        );
+        run(&directory, &[11]).unwrap();
+        let manifest = TrackManifest::read(&directory.join(TRACK_MANIFEST_FILE_NAME)).unwrap();
+        assert_eq!(manifest.tracks.len(), 2);
+        assert_eq!(manifest.tracks[0].state, TrackState::Complete);
+        assert_eq!(manifest.tracks[1].state, TrackState::Incomplete);
+        assert!(crate::continuation::run(&directory).is_err());
+        run(&directory, &[]).unwrap();
+        crate::continuation::run(&directory).unwrap();
+        let session = SessionStore::load(&directory).unwrap();
+        assert_eq!(session.record().state, WorkflowState::ReadyForTranscription);
+        assert_eq!(session.record().stopped_at_unix_millis, None);
+        assert_eq!(
+            session
+                .record()
+                .failures
+                .iter()
+                .filter(|f| f.kind == "recording_interrupted")
+                .count(),
+            1
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_discovers_an_omitted_speaker_in_existing_manifest() {
+        let directory = fixture("missing-speaker", &[(11, 100), (22, 200)]);
+        let path = directory.join(TRACK_MANIFEST_FILE_NAME);
+        let mut manifest = TrackManifest::read(&path).unwrap();
+        manifest
+            .tracks
+            .retain(|track| track.discord_user_id == "11");
+        manifest.write(&directory).unwrap();
+
+        run(&directory, &[22]).unwrap();
+        let manifest = TrackManifest::read(&path).unwrap();
+        assert_eq!(manifest.tracks.len(), 2);
+        assert_eq!(manifest.tracks[0].state, TrackState::Incomplete);
+        assert_eq!(manifest.tracks[1].state, TrackState::Complete);
+        assert_eq!(manifest.tracks[1].source_ssrcs, [200]);
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn selected_recovery_rebuilds_only_the_named_user_and_still_waits() {

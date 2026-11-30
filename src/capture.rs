@@ -31,6 +31,7 @@ use crate::{
     identity::{IdentityRouter, RoutingAction, UnresolvedSsrcAbandonment, UserIdentity},
     journal::{self, PacketRecord},
     live_flac::{LiveFlacStage, LiveTrackSummary, StageReport as LiveFlacReport, TrackAbandonment},
+    operation_lease::SessionOperationLease,
     participants::ParticipantContext,
     playout::{self, OpusPayloadBounds, PlayoutDecision, PlayoutRecord, RoutingStamp},
     session::{self, NewSession, SessionEvent, WorkflowState},
@@ -68,6 +69,7 @@ pub(crate) struct CaptureSender {
 /// Dropping a sender is not the normal stop protocol: `stop` closes the queue,
 /// drains accepted records, and finalises the downstream stages deterministically.
 pub(crate) struct CaptureDrain {
+    lease: Arc<SessionOperationLease>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<io::Result<ConsumerSummary>>,
     metrics: Arc<ProducerMetrics>,
@@ -81,6 +83,8 @@ struct ProducerMetrics {
     accepted: AtomicU64,
     full_drops: AtomicU64,
     closed_drops: AtomicU64,
+    packet_drops: AtomicU64,
+    routing_tick_drops: AtomicU64,
     event_drops: AtomicU64,
     playout_drops: AtomicU64,
     audio_drops: AtomicU64,
@@ -217,6 +221,10 @@ fn start_in_session_directory(
     playout_writer.flush()?;
     playout_writer.get_ref().sync_data()?;
 
+    // Acquire exclusive ownership before publishing the recording state.
+    let lease = Arc::new(
+        SessionOperationLease::acquire(session_directory.path()).map_err(io::Error::other)?,
+    );
     let session_store = session::SessionStore::create(
         session_directory.path(),
         NewSession {
@@ -234,18 +242,23 @@ fn start_in_session_directory(
     let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
     let (stop, stop_receiver) = oneshot::channel();
     let metrics = Arc::new(ProducerMetrics::default());
-    let task = tokio::spawn(consume(
-        receiver,
-        stop_receiver,
-        packet_writer,
-        event_writer,
-        playout_writer,
-        diagnostic_writer,
-        identity_router,
-        live_flac,
-        session_store,
-        started_at_unix_millis,
-    ));
+    let consumer_lease = Arc::clone(&lease);
+    let task = tokio::spawn(async move {
+        let _lease = consumer_lease;
+        consume(
+            receiver,
+            stop_receiver,
+            packet_writer,
+            event_writer,
+            playout_writer,
+            diagnostic_writer,
+            identity_router,
+            live_flac,
+            session_store,
+            started_at_unix_millis,
+        )
+        .await
+    });
     let session_directory = session_directory.disarm();
 
     Ok((
@@ -255,6 +268,7 @@ fn start_in_session_directory(
             session_start: Instant::now(),
         },
         CaptureDrain {
+            lease,
             stop,
             task,
             metrics,
@@ -407,6 +421,8 @@ impl CaptureSender {
     fn try_send_record(&self, record: CaptureRecord) {
         // A rejected playout record loses authoritative evidence and, when
         // present, decoded PCM. Count both categories, but only one queue drop.
+        let is_packet = matches!(&record, CaptureRecord::Packet(_));
+        let is_routing_tick = matches!(&record, CaptureRecord::RoutingTick { .. });
         let is_event = matches!(&record, CaptureRecord::Event(_));
         let is_playout = matches!(&record, CaptureRecord::Playout { .. });
         let is_audio = matches!(
@@ -427,6 +443,14 @@ impl CaptureSender {
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.metrics.full_drops.fetch_add(1, Ordering::Relaxed);
+                if is_packet {
+                    self.metrics.packet_drops.fetch_add(1, Ordering::Relaxed);
+                }
+                if is_routing_tick {
+                    self.metrics
+                        .routing_tick_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 if is_event {
                     self.metrics.event_drops.fetch_add(1, Ordering::Relaxed);
                 }
@@ -442,6 +466,14 @@ impl CaptureSender {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.metrics.closed_drops.fetch_add(1, Ordering::Relaxed);
+                if is_packet {
+                    self.metrics.packet_drops.fetch_add(1, Ordering::Relaxed);
+                }
+                if is_routing_tick {
+                    self.metrics
+                        .routing_tick_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 if is_event {
                     self.metrics.event_drops.fetch_add(1, Ordering::Relaxed);
                 }
@@ -481,6 +513,7 @@ impl CaptureDrain {
         external_failure: Option<(&'static str, String)>,
     ) -> io::Result<RecordingOutcome> {
         let Self {
+            lease: _lease,
             stop,
             task,
             metrics,
@@ -519,7 +552,8 @@ impl CaptureDrain {
         println!(
             "Capture queue: {} records accepted, {} consumed ({} packets, {} events, \
              {} playout decisions, {} audio frames, {} routing ticks), {} full drops, {} closed drops, \
-             {} event drops, {} playout drops, {} audio drops, high-water {}/{}, \
+             {} packet drops, {} event drops, {} playout drops, {} audio drops, \
+             {} routing-tick drops, high-water {}/{}, \
              {} packet bytes and {} audio samples consumed.",
             metrics.accepted.load(Ordering::Relaxed),
             summary.records,
@@ -530,9 +564,11 @@ impl CaptureDrain {
             summary.routing_ticks,
             metrics.full_drops.load(Ordering::Relaxed),
             metrics.closed_drops.load(Ordering::Relaxed),
+            metrics.packet_drops.load(Ordering::Relaxed),
             metrics.event_drops.load(Ordering::Relaxed),
             metrics.playout_drops.load(Ordering::Relaxed),
             metrics.audio_drops.load(Ordering::Relaxed),
+            metrics.routing_tick_drops.load(Ordering::Relaxed),
             metrics.high_water.load(Ordering::Relaxed),
             QUEUE_CAPACITY,
             summary.packet_bytes,
@@ -1268,31 +1304,67 @@ fn finalize_recording(
 
     let full_drops = metrics.full_drops.load(Ordering::Relaxed);
     let closed_drops = metrics.closed_drops.load(Ordering::Relaxed);
+    let packet_drops = metrics.packet_drops.load(Ordering::Relaxed);
+    let event_drops = metrics.event_drops.load(Ordering::Relaxed);
+    let playout_drops = metrics.playout_drops.load(Ordering::Relaxed);
     let audio_drops = metrics.audio_drops.load(Ordering::Relaxed);
-    let capture_queue_fault = full_drops > 0 || closed_drops > 0 || audio_drops > 0;
+    let routing_tick_drops = metrics.routing_tick_drops.load(Ordering::Relaxed);
+    let capture_queue_fault = [
+        full_drops,
+        closed_drops,
+        packet_drops,
+        event_drops,
+        playout_drops,
+        audio_drops,
+        routing_tick_drops,
+    ]
+    .into_iter()
+    .any(|n| n > 0);
+    // Packet, event, playout and maintenance records are mutually exclusive.
+    // Decoded audio is a subset of playout, not another queue record.
+    let classified = packet_drops
+        .checked_add(event_drops)
+        .and_then(|n| n.checked_add(playout_drops))
+        .and_then(|n| n.checked_add(routing_tick_drops));
+    let consistent = classified.is_some()
+        && classified == full_drops.checked_add(closed_drops)
+        && audio_drops <= playout_drops;
+    let authoritative_loss =
+        !consistent || packet_drops > 0 || event_drops > 0 || playout_drops > 0;
     if capture_queue_fault {
+        let kind = if authoritative_loss {
+            "capture_authoritative_drop"
+        } else {
+            "capture_routing_tick_drop"
+        };
         session_store.record_failure(
             stopped_at,
-            "capture_queue_drop",
+            kind,
             format!(
                 "capture queue rejected {full_drops} records while full and \
-                 {closed_drops} records after closure, including \
-                 {audio_drops} decoded-audio records"
+                 {closed_drops} after closure: {packet_drops} packet, {event_drops} event, \
+                 {playout_drops} playout (including {audio_drops} decoded-audio), \
+                 {routing_tick_drops} routing-tick; classification consistent: {consistent}"
             ),
         )?;
     }
 
-    if audio_drops > 0 {
-        // Callback-side routing state is intentionally not duplicated merely
-        // to attribute an exceptional ingress overload. Every user who reached
-        // routine routing is conservatively treated as potentially affected.
+    if audio_drops > 0 || routing_tick_drops > 0 {
+        // Lost PCM or routing maintenance may affect any user track.
+        // Recovery can reconstruct maintenance-only faults from retained
+        // authoritative journals; a combined playout/PCM drop is not recoverable.
+        let reason = if audio_drops > 0 {
+            "capture_audio_drop"
+        } else {
+            "capture_routing_tick_drop"
+        };
         for user_id in track_summaries
             .keys()
             .chain(summary.routed_users.iter())
             .copied()
             .collect::<Vec<_>>()
         {
-            abandonment_reasons.insert(user_id, "capture_audio_drop".to_owned());
+            abandonment_reasons.insert(user_id, reason.to_owned());
         }
     }
 
@@ -1589,6 +1661,7 @@ mod tests {
 
         assert_eq!(metrics.accepted.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.full_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.packet_drops.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.high_water.load(Ordering::Relaxed), 1);
     }
 
@@ -1620,6 +1693,32 @@ mod tests {
         assert_eq!(record.decoded_samples, 960);
         assert_eq!(samples.unwrap(), vec![1; 960]);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn packet_event_and_maintenance_drops_are_classified_for_both_rejection_modes() {
+        let (sender, receiver) = mpsc::channel(1);
+        let metrics = Arc::new(ProducerMetrics::default());
+        let sender = CaptureSender {
+            sender,
+            metrics: Arc::clone(&metrics),
+            session_start: Instant::now(),
+        };
+        sender.try_send(packet(1));
+        sender.try_send(packet(2));
+        sender.try_send_speaker_mapping(123, Some("789".to_owned()), 1);
+        sender.try_advance_routing_tick(10);
+        drop(receiver);
+        sender.try_send(packet(3));
+        sender.try_send_speaker_mapping(123, Some("789".to_owned()), 1);
+        sender.try_advance_routing_tick(11);
+        assert_eq!(metrics.full_drops.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.closed_drops.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.packet_drops.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.event_drops.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.routing_tick_drops.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.playout_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.audio_drops.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1871,7 +1970,8 @@ role = "chair"
         );
         assert_eq!(manifest.tracks[0].source_ssrcs, [123]);
         assert!(!session_path.join("tracks/ssrc-123.flac").exists());
-        assert!(!session_path.join("transcription").exists());
+        assert!(session_path.join("transcription/worker.lock").is_file());
+        assert!(SessionOperationLease::acquire(&session_path).is_ok());
 
         crate::inspect::run(&session_path).unwrap();
         crate::verify_tracks::run(&session_path).unwrap();
@@ -2224,6 +2324,27 @@ role = "chair"
     }
 
     #[tokio::test]
+    async fn active_recording_excludes_offline_mutation_until_finalisation() {
+        let directory = env::temp_dir().join(format!(
+            "echoscribe-recording-lease-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let participants = ParticipantContext::empty_for_test();
+        let (_sender, drain) = start(&directory, "123", "456", 1, &participants, false).unwrap();
+        let session_path = drain.session_directory().to_path_buf();
+        assert!(SessionOperationLease::acquire(&session_path).is_err());
+        let error = crate::routine_recovery::run(&session_path, &[]).unwrap_err();
+        assert!(error.to_string().contains("another mutating operation"));
+        drain.stop().await.unwrap();
+        assert!(SessionOperationLease::acquire(&session_path).is_ok());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn actual_consumer_error_closes_ingress_without_operator_stop() {
         let output_directory = env::temp_dir().join(format!(
             "echoscribe-consumer-closure-{}-{}",
@@ -2281,6 +2402,7 @@ role = "chair"
             ))
         });
         let drain = CaptureDrain {
+            lease: Arc::new(SessionOperationLease::acquire(&session_path).unwrap()),
             stop,
             task,
             metrics: Arc::new(ProducerMetrics::default()),
@@ -2386,7 +2508,15 @@ role = "chair"
         );
         let session = session::SessionStore::load(&session_path).unwrap();
         assert_eq!(session.record().state, WorkflowState::AwaitingOperator);
-        assert_eq!(session.record().failures[0].kind, "capture_queue_drop");
+        assert_eq!(
+            session.record().failures[0].kind,
+            "capture_authoritative_drop"
+        );
+        assert!(
+            session.record().failures[0]
+                .message
+                .contains("classification consistent: false")
+        );
         fs::remove_dir_all(output_directory).unwrap();
     }
 
@@ -2412,6 +2542,7 @@ role = "chair"
             Some(vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize]),
         );
         drain.metrics.full_drops.fetch_add(1, Ordering::Relaxed);
+        drain.metrics.playout_drops.fetch_add(1, Ordering::Relaxed);
         drain.metrics.audio_drops.fetch_add(1, Ordering::Relaxed);
 
         let outcome = drain.stop().await.unwrap();
@@ -2437,10 +2568,101 @@ role = "chair"
             .record()
             .failures
             .iter()
-            .find(|failure| failure.kind == "capture_queue_drop")
-            .expect("aggregate capture queue failure should be durable");
-        assert!(failure.message.contains("1 decoded-audio records"));
+            .find(|failure| failure.kind == "capture_authoritative_drop")
+            .expect("combined playout and PCM loss must be authoritative");
+        assert!(
+            failure
+                .message
+                .contains("1 playout (including 1 decoded-audio)")
+        );
+        assert!(failure.message.contains("classification consistent: true"));
         fs::remove_dir_all(output_directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn maintenance_only_drop_can_be_recovered_without_losing_authoritative_integrity() {
+        let directory = env::temp_dir().join(format!(
+            "echoscribe-maintenance-drop-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let participants = ParticipantContext::empty_for_test();
+        let (sender, drain) = start(&directory, "123", "456", 1, &participants, false).unwrap();
+        let session_path = drain.session_directory().to_path_buf();
+        sender.try_send_speaker_mapping(123, Some("789".into()), 1);
+        sender.try_send_playout(10, 123, None, Some(vec![0; 960]));
+        drain.metrics.full_drops.fetch_add(1, Ordering::Relaxed);
+        drain
+            .metrics
+            .routing_tick_drops
+            .fetch_add(1, Ordering::Relaxed);
+
+        let outcome = drain.stop().await.unwrap();
+        assert_eq!(
+            outcome,
+            RecordingOutcome::AwaitingOperator {
+                incomplete_users: vec![789]
+            }
+        );
+        let session = session::SessionStore::load(&session_path).unwrap();
+        assert_eq!(session.record().failures.len(), 1);
+        assert_eq!(
+            session.record().failures[0].kind,
+            "capture_routing_tick_drop"
+        );
+        assert!(
+            session.record().failures[0]
+                .message
+                .contains("1 routing-tick")
+        );
+        assert!(
+            session.record().failures[0]
+                .message
+                .contains("classification consistent: true")
+        );
+
+        assert!(crate::continuation::run(&session_path).is_err());
+        crate::routine_recovery::run(&session_path, &[]).unwrap();
+        crate::continuation::run(&session_path).unwrap();
+        assert_eq!(
+            session::SessionStore::load(&session_path)
+                .unwrap()
+                .record()
+                .state,
+            WorkflowState::ReadyForTranscription
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn maintenance_only_drop_without_audio_needs_no_track_rebuild() {
+        let directory = env::temp_dir().join(format!(
+            "echoscribe-empty-maintenance-drop-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let participants = ParticipantContext::empty_for_test();
+        let (_sender, drain) = start(&directory, "123", "456", 1, &participants, false).unwrap();
+        let session_path = drain.session_directory().to_path_buf();
+        drain.metrics.full_drops.fetch_add(1, Ordering::Relaxed);
+        drain
+            .metrics
+            .routing_tick_drops
+            .fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            drain.stop().await.unwrap(),
+            RecordingOutcome::AwaitingOperator {
+                incomplete_users: Vec::new()
+            }
+        );
+        crate::continuation::run(&session_path).unwrap();
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]

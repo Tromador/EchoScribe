@@ -159,7 +159,9 @@ fn continue_with_stages(
         }
         (
             PREVIOUS_SESSION_FORMAT_VERSION | RECORDING_SESSION_FORMAT_VERSION,
-            WorkflowState::AwaitingOperator,
+            WorkflowState::AwaitingOperator
+            | WorkflowState::RecordedClean
+            | WorkflowState::RecordedIncomplete,
         ) if record.files.results.is_none() => {
             stages.validate_recording_continuation(session_directory, lease)?;
             run_ready_pipeline(session_directory, lease, stages)

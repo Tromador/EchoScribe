@@ -528,6 +528,58 @@ impl SessionStore {
         self.persist(updated)
     }
 
+    /// Explicit offline recovery may reopen a stranded recording boundary,
+    /// but only while the caller holds the exclusive session operation lease.
+    /// A recording without a durable finalisation checkpoint has an unknown
+    /// stop time and potentially missing buffered evidence.
+    pub(crate) fn prepare_recording_recovery(&mut self, now: u64) -> io::Result<()> {
+        if !matches!(
+            self.record.format,
+            PREVIOUS_SESSION_FORMAT_VERSION | RECORDING_SESSION_FORMAT_VERSION
+        ) || self.record.files.work_items.is_some()
+            || self.record.files.results.is_some()
+        {
+            return Err(invalid_data(
+                "recording recovery requires recording-stage authority",
+            ));
+        }
+        let mut updated = self.record.clone();
+        match updated.state {
+            WorkflowState::AwaitingOperator => return Ok(()),
+            WorkflowState::Recording => {
+                let finalized_at = updated
+                    .checkpoints
+                    .iter()
+                    .rev()
+                    .find(|checkpoint| {
+                        matches!(
+                            checkpoint.stage.as_str(),
+                            "recording_finalized_clean" | "recording_finalized_incomplete"
+                        )
+                    })
+                    .map(|checkpoint| checkpoint.completed_at_unix_millis);
+                updated.stopped_at_unix_millis = finalized_at;
+                if finalized_at.is_none() {
+                    updated.failures.push(FailureRecord {
+                        recorded_at_unix_millis: now,
+                        state: WorkflowState::Recording,
+                        kind: "recording_interrupted".to_owned(),
+                        message: "explicit recovery of interrupted recording; original stop time and any unflushed journal suffix are unknown".to_owned(),
+                    });
+                }
+            }
+            WorkflowState::RecordedClean | WorkflowState::RecordedIncomplete => {}
+            state => {
+                return Err(invalid_data(format!(
+                    "track recovery cannot reopen state {}",
+                    state.as_str()
+                )));
+            }
+        }
+        updated.state = WorkflowState::AwaitingOperator;
+        self.persist(updated)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn record_failure(
         &mut self,
@@ -1487,6 +1539,42 @@ mod tests {
         let reloaded = SessionStore::load(&directory).unwrap();
         assert_eq!(reloaded.record().state, WorkflowState::AwaitingOperator);
         assert_eq!(reloaded.record().stopped_at_unix_millis, Some(2_000));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn interrupted_recording_recovery_records_unknown_stop_and_fault_atomically() {
+        let directory = test_directory("interrupted-recording-boundary");
+        let participants = ParticipantContext::empty_for_test();
+        let mut store = create_store(&directory, &participants);
+        fail_record_write_after(&directory, 0);
+        assert!(store.prepare_recording_recovery(2_000).is_err());
+        let before = SessionStore::load(&directory).unwrap();
+        assert_eq!(before.record().state, WorkflowState::Recording);
+        assert!(before.record().failures.is_empty());
+
+        store.prepare_recording_recovery(2_001).unwrap();
+        store.prepare_recording_recovery(2_002).unwrap();
+        let after = SessionStore::load(&directory).unwrap();
+        assert_eq!(after.record().state, WorkflowState::AwaitingOperator);
+        assert_eq!(after.record().stopped_at_unix_millis, None);
+        assert_eq!(after.record().failures.len(), 1);
+        assert_eq!(after.record().failures[0].kind, "recording_interrupted");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn finalized_recording_checkpoint_preserves_known_stop_on_recovery() {
+        let directory = test_directory("finalized-recording-boundary");
+        let participants = ParticipantContext::empty_for_test();
+        let mut store = create_store(&directory, &participants);
+        store
+            .record_checkpoint(2_000, "recording_finalized_clean")
+            .unwrap();
+        store.prepare_recording_recovery(2_001).unwrap();
+        assert_eq!(store.record().state, WorkflowState::AwaitingOperator);
+        assert_eq!(store.record().stopped_at_unix_millis, Some(2_000));
+        assert!(store.record().failures.is_empty());
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -111,7 +111,7 @@ cargo run --release --manifest-path <root>/Cargo.toml -- <arguments>
 | `routine_recovery.rs` | User-keyed routine FLAC regeneration, mapping replay, publication, and durable recovery evidence. |
 | `continuation.rs` | Recording-recovery validation and transition back to `ready_for_transcription`. |
 | `work_items.rs` | Playout-derived candidate ranges, merge policy, refinement interface, stable global work manifest. |
-| `operation_lease.rs` | Exclusive per-session operating-system lock shared by all mutating offline operations. |
+| `operation_lease.rs` | Exclusive per-session operating-system lock shared by recording, finalisation and mutating offline operations. |
 | `stage.rs` | Distinguishes pre-acceptance refusal from failure after a pipeline stage has begun publication. |
 | `transcription.rs` | Rust worker orchestration, result-prefix validation, failure publication, rewind continuation, and transcript rendering. |
 | `orchestration.rs` | One-stop post-recording coordinator and stage-aware configured continuation. |
@@ -165,9 +165,9 @@ Discord gateway                     Discord voice
                   per-user FLAC writers
 ```
 
-The initial callback queue carries packet, event, playout, decoded-audio, and
-routing-tick records. It is bounded at 4,096 records. Callbacks use `try_send`;
-they never wait for capacity or perform file/codec work.
+The initial callback queue carries packet, event, combined playout/decoded-audio,
+and routing-tick records. It is bounded at 4,096 records. Callbacks use
+`try_send`; they never wait for capacity or perform file/codec work.
 
 The single capture consumer owns authoritative ordering and all journal
 writers. Derived FLAC encoding is separated behind another queue after the
@@ -445,10 +445,21 @@ and loss-concealment lengths when recovering or rebuilding work items. The
 journal header and session declaration must agree; a format-2 journal is not
 automatically converted to format 3.
 
-Queue-full rejection abandons only the user whose frame was rejected. A
-decoded-audio rejection at the earlier shared ingress cannot safely attribute
-the loss, so every produced/routed routine track is conservatively incomplete
-with reason `capture_audio_drop`.
+A rejection at the downstream live FLAC queue abandons only the affected
+user's track. Shared ingress rejections are classified durably by packet,
+event, playout and routing-tick counts; decoded-audio drops are a subset of
+playout drops, not additional rejected records. Any authoritative loss or
+inconsistent classification records `capture_authoritative_drop` and blocks
+continuation. In format 3, a combined playout/PCM rejection cannot be repaired
+by rebuilding FLAC.
+
+Maintenance-only loss records `capture_routing_tick_drop`. It may affect
+routing decisions, so every affected routine track is conservatively
+incomplete and must be recovered from intact journals before continuation.
+With no attributable audio there are no tracks to rebuild. Historical
+format-2 aggregate queue failures remain recoverable when their counts
+establish that only separately queued decoded PCM was lost; the same
+aggregate cannot establish audio-only loss in format 3.
 
 ## 10. Shutdown and track publication
 
@@ -522,7 +533,19 @@ journal are invalid. RTP arrival time is not used for format-3 attribution.
 Routine recovery merges every selected user's SSRCs into one aligned FLAC.
 It records started and completed checkpoints per user, publishes recovered
 files through the normal `.part` lifecycle, updates `tracks.json`, and
-deliberately remains in `awaiting_operator`.
+deliberately leaves the session in `awaiting_operator`. The latest started
+checkpoint invalidates earlier completion evidence for that user, including
+legacy tail-specific completion. Missing derived manifest entries are
+discovered from authoritative replay activity and participant/identity evidence.
+
+Explicit recovery can atomically reopen a stranded recording boundary under
+the session lease. Without a durable finalisation checkpoint, the interruption
+is recorded as `recording_interrupted`, the original stop timestamp remains
+unknown, and every routine track must be reconstructed before continuation.
+This validates the retained evidence only; a lost buffered suffix cannot be
+proved absent or recreated. With a finalisation checkpoint the recorded stop
+timestamp is preserved. Continuation can validate stranded stopped-recording
+states directly but cannot silently reopen `recording`.
 
 Formats 1 and 2 retain the timestamp-based replay approximation and the
 historical disconnect-tail compatibility rules. For journals produced before
@@ -886,7 +909,8 @@ Read-only inspection and verification do not acquire the lease.
 
 ## 16. One-stop stage coordination
 
-The live period is outside the offline operation lease. After clean recording,
+The recorder acquires the lease before publishing `session.json` and holds
+it through capture and finalisation. After clean recording releases it,
 `orchestration.rs` acquires the lease, reloads authority, and retains ownership
 through work construction, result publication, Python, transcript publication,
 and completion.
