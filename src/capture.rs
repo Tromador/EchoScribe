@@ -296,6 +296,10 @@ impl Drop for SessionDirectoryGuard {
 }
 
 impl CaptureSender {
+    pub(crate) async fn consumer_closed(&self) {
+        self.sender.closed().await;
+    }
+
     /// Submit decrypted packet evidence without waiting for queue capacity.
     pub(crate) fn try_send(&self, packet: CapturedPacket) {
         let arrival_nanos_since_session_start =
@@ -656,104 +660,118 @@ async fn consume(
     );
     durability_sync_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    loop {
-        tokio::select! {
-            // Shutdown wins once requested, then closes and drains the accepted
-            // record set before derived stages are stopped.
-            biased;
+    let result = async {
+        loop {
+            tokio::select! {
+                // Shutdown wins once requested, then closes and drains the accepted
+                // record set before derived stages are stopped.
+                biased;
 
-            _ = &mut stop => {
-                receiver.close();
+                _ = &mut stop => {
+                    receiver.close();
 
-                while let Some(record) = receiver.recv().await {
-                    write_and_observe(
-                        &mut packet_writer,
-                        &mut event_writer,
-                        &mut playout_writer,
-                        &mut diagnostic_writer,
-                        &mut identity_router,
-                        &mut live_flac,
-                        &failure_sender,
-                        &mut summary,
-                        record,
-                    )?;
-                }
-
-                finish_identity_routing(
-                    &mut event_writer,
-                    &mut identity_router,
-                    &mut live_flac,
-                    &failure_sender,
-                    &mut summary,
-                )?;
-                let live_report = live_flac.stop().await;
-                record_live_flac_failures(&failure_sender, &summary, &live_report);
-                drop(failure_sender);
-                await_failure_recorder(failure_task).await?;
-                return finish(
-                    packet_writer,
-                    event_writer,
-                    playout_writer,
-                    diagnostic_writer,
-                    live_report,
-                    summary,
-                );
-            }
-            _ = checkpoint_interval.tick() => {
-                checkpoint(
-                    &mut packet_writer,
-                    &mut event_writer,
-                    &mut playout_writer,
-                    &mut diagnostic_writer,
-                )?;
-                summary.checkpoints += 1;
-            }
-            _ = durability_sync_interval.tick() => {
-                sync_data(
-                    &packet_writer,
-                    &event_writer,
-                    &playout_writer,
-                    &mut diagnostic_writer,
-                )?;
-                summary.durability_syncs += 1;
-            }
-            record = receiver.recv() => {
-                match record {
-                    Some(record) => write_and_observe(
-                        &mut packet_writer,
-                        &mut event_writer,
-                        &mut playout_writer,
-                        &mut diagnostic_writer,
-                        &mut identity_router,
-                        &mut live_flac,
-                        &failure_sender,
-                        &mut summary,
-                        record,
-                    )?,
-                    None => {
-                        finish_identity_routing(
+                    while let Some(record) = receiver.recv().await {
+                        write_and_observe(
+                            &mut packet_writer,
                             &mut event_writer,
+                            &mut playout_writer,
+                            &mut diagnostic_writer,
                             &mut identity_router,
                             &mut live_flac,
                             &failure_sender,
                             &mut summary,
+                            record,
                         )?;
-                        let live_report = live_flac.stop().await;
-                        record_live_flac_failures(&failure_sender, &summary, &live_report);
-                        drop(failure_sender);
-                        await_failure_recorder(failure_task).await?;
-                        return finish(
-                            packet_writer,
-                            event_writer,
-                            playout_writer,
-                            diagnostic_writer,
-                            live_report,
-                            summary,
-                        );
+                    }
+
+                    finish_identity_routing(
+                        &mut event_writer,
+                        &mut identity_router,
+                        &mut live_flac,
+                        &failure_sender,
+                        &mut summary,
+                    )?;
+                    let live_report = live_flac.stop().await;
+                    record_live_flac_failures(&failure_sender, &summary, &live_report);
+
+                    return finish(
+                        packet_writer,
+                        event_writer,
+                        playout_writer,
+                        diagnostic_writer,
+                        live_report,
+                        summary,
+                    );
+                }
+                _ = checkpoint_interval.tick() => {
+                    checkpoint(
+                        &mut packet_writer,
+                        &mut event_writer,
+                        &mut playout_writer,
+                        &mut diagnostic_writer,
+                    )?;
+                    summary.checkpoints += 1;
+                }
+                _ = durability_sync_interval.tick() => {
+                    sync_data(
+                        &packet_writer,
+                        &event_writer,
+                        &playout_writer,
+                        &mut diagnostic_writer,
+                    )?;
+                    summary.durability_syncs += 1;
+                }
+                record = receiver.recv() => {
+                    match record {
+                        Some(record) => write_and_observe(
+                            &mut packet_writer,
+                            &mut event_writer,
+                            &mut playout_writer,
+                            &mut diagnostic_writer,
+                            &mut identity_router,
+                            &mut live_flac,
+                            &failure_sender,
+                            &mut summary,
+                            record,
+                        )?,
+                        None => {
+                            finish_identity_routing(
+                                &mut event_writer,
+                                &mut identity_router,
+                                &mut live_flac,
+                                &failure_sender,
+                                &mut summary,
+                            )?;
+                            let live_report = live_flac.stop().await;
+                            record_live_flac_failures(&failure_sender, &summary, &live_report);
+
+                            return finish(
+                                packet_writer,
+                                event_writer,
+                                playout_writer,
+                                diagnostic_writer,
+                                live_report,
+                                summary,
+                            );
+                        }
                     }
                 }
             }
         }
+    }
+    .await;
+    // Even on an early writer error, close ingress and join the metadata
+    // writer before orchestration reloads and updates session.json.
+    receiver.close();
+    drop(failure_sender);
+    let recorder_result = await_failure_recorder(failure_task).await;
+    match (result, recorder_result) {
+        (Ok(summary), Ok(())) => Ok(summary),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(recorder_error)) => Err(io::Error::new(
+            error.kind(),
+            format!("{error}; session failure recorder also failed: {recorder_error}"),
+        )),
     }
 }
 
@@ -2203,6 +2221,33 @@ role = "chair"
         assert!(part_path.is_file());
         assert!(!tracks.join("user-789.flac").exists());
         fs::remove_dir_all(session_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_consumer_error_closes_ingress_without_operator_stop() {
+        let output_directory = env::temp_dir().join(format!(
+            "echoscribe-consumer-closure-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let participants = ParticipantContext::empty_for_test();
+        let (sender, drain) =
+            start(&output_directory, "123", "456", 1, &participants, false).unwrap();
+        let session_path = drain.session_directory().to_path_buf();
+
+        sender.try_send_speaker_mapping(123, Some("not-a-user-id".to_owned()), 1);
+        tokio::time::timeout(Duration::from_secs(5), sender.consumer_closed())
+            .await
+            .expect("consumer closure should wake recording orchestration");
+        let error = drain.stop().await.unwrap_err();
+        assert!(error.to_string().contains("invalid Discord user ID"));
+        let session = session::SessionStore::load(&session_path).unwrap();
+        assert_eq!(session.record().state, WorkflowState::AwaitingOperator);
+        assert_eq!(session.record().failures[0].kind, "capture_consumer");
+        fs::remove_dir_all(output_directory).unwrap();
     }
 
     #[tokio::test]

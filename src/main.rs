@@ -54,10 +54,119 @@ use songbird::{
     driver::{Channels, DecodeConfig, DecodeMode, SampleRate},
 };
 use telemetry::VoiceTelemetry;
+use tokio::sync::watch;
+
+type RecordingFailure = (&'static str, String);
+
+#[derive(Default)]
+struct VoiceMembership {
+    bot_id: Option<u64>,
+    reached_target: bool,
+    stopping: bool,
+}
+
+impl VoiceMembership {
+    fn observe(&mut self, user_id: u64, in_target: bool) -> Option<bool> {
+        if self.bot_id != Some(user_id) {
+            return None;
+        }
+        if self.stopping {
+            return Some(false);
+        }
+        if in_target {
+            self.reached_target = true;
+            return Some(false);
+        }
+        Some(self.reached_target)
+    }
+}
+
+/// Owns the first terminal voice-membership fault and the recording cutoff.
+struct RecordingControl {
+    membership: Mutex<VoiceMembership>,
+    ready: watch::Sender<bool>,
+    fault: watch::Sender<Option<RecordingFailure>>,
+    telemetry: Arc<VoiceTelemetry>,
+}
+
+impl RecordingControl {
+    fn new(telemetry: Arc<VoiceTelemetry>) -> Self {
+        Self {
+            membership: Mutex::new(VoiceMembership::default()),
+            ready: watch::channel(false).0,
+            fault: watch::channel(None).0,
+            telemetry,
+        }
+    }
+
+    fn ready(&self, bot_id: u64) {
+        let mut membership = self.membership.lock().unwrap_or_else(|p| p.into_inner());
+        if !membership.stopping {
+            membership.bot_id = Some(bot_id);
+            self.ready.send_replace(true);
+        }
+    }
+
+    fn joined(&self) {
+        let mut membership = self.membership.lock().unwrap_or_else(|p| p.into_inner());
+        if !membership.stopping {
+            membership.reached_target = true;
+        }
+    }
+
+    fn observe_bot_state(
+        &self,
+        user_id: u64,
+        channel: Option<ChannelId>,
+        target: ChannelId,
+    ) -> bool {
+        let mut membership = self.membership.lock().unwrap_or_else(|p| p.into_inner());
+        match membership.observe(user_id, channel == Some(target)) {
+            None => false,
+            Some(false) => true,
+            Some(true) => {
+                membership.stopping = true;
+                self.telemetry.stop_accepting();
+                let message = match channel {
+                    Some(channel) => {
+                        format!("recording bot moved from configured channel {target} to {channel}")
+                    }
+                    None => format!("recording bot disconnected from configured channel {target}"),
+                };
+                self.fault.send_replace(Some(("voice_membership", message)));
+                true
+            }
+        }
+    }
+
+    async fn wait_ready(&self) {
+        let mut ready = self.ready.subscribe();
+        ready
+            .wait_for(|ready| *ready)
+            .await
+            .expect("recording control owns sender");
+    }
+
+    async fn wait_fault(&self) -> RecordingFailure {
+        let mut fault = self.fault.subscribe();
+        let value = fault
+            .wait_for(Option::is_some)
+            .await
+            .expect("recording control owns sender");
+        value.as_ref().expect("fault predicate checked").clone()
+    }
+
+    fn stop(&self) -> Option<RecordingFailure> {
+        let mut membership = self.membership.lock().unwrap_or_else(|p| p.into_inner());
+        membership.stopping = true;
+        self.telemetry.stop_accepting();
+        self.fault.borrow().clone()
+    }
+}
 
 /// Serenity gateway handler for identity and voice-channel membership evidence.
 struct Handler {
-    voice_manager: Arc<Songbird>,
+    control: Arc<RecordingControl>,
     telemetry: Arc<VoiceTelemetry>,
     guild_id: GuildId,
     channel_id: ChannelId,
@@ -124,28 +233,10 @@ impl EventHandler for Handler {
             ready.user.name, ready.user.id
         );
 
-        // Register receive telemetry before joining so initial voice evidence is
-        // not lost during connection establishment.
-        let call = self.voice_manager.get_or_insert(self.guild_id);
-        {
-            let mut call = call.lock().await;
-            self.telemetry.register(&mut call);
-        }
-
-        match self
-            .voice_manager
-            .join(self.guild_id, self.channel_id)
-            .await
-        {
-            Ok(_) => println!(
-                "Voice connection established for guild {} and channel {}.",
-                self.guild_id, self.channel_id
-            ),
-            Err(error) => eprintln!(
-                "Failed to join guild {} channel {}: {error}",
-                self.guild_id, self.channel_id
-            ),
-        }
+        // The main recording task owns the join future, so shutdown can cancel
+        // an in-progress join before removing the call. Repeated Ready events
+        // do not start another join.
+        self.control.ready(ready.user.id.get());
     }
 
     async fn voice_state_update(
@@ -154,19 +245,25 @@ impl EventHandler for Handler {
         old: Option<VoiceState>,
         new: VoiceState,
     ) {
-        let member = new
-            .member
-            .as_ref()
-            .or_else(|| old.as_ref().and_then(|state| state.member.as_ref()));
-        if member.is_some_and(|member| member.user.bot) {
-            return;
-        }
-
         let belongs_to_configured_guild = new.guild_id == Some(self.guild_id)
             || old
                 .as_ref()
                 .is_some_and(|state| state.guild_id == Some(self.guild_id));
         if !belongs_to_configured_guild {
+            return;
+        }
+
+        if self
+            .control
+            .observe_bot_state(new.user_id.get(), new.channel_id, self.channel_id)
+        {
+            return;
+        }
+        let member = new
+            .member
+            .as_ref()
+            .or_else(|| old.as_ref().and_then(|state| state.member.as_ref()));
+        if member.is_some_and(|member| member.user.bot) {
             return;
         }
 
@@ -251,6 +348,7 @@ impl Handler {
 async fn build_client(
     config: &Config,
     telemetry: Arc<VoiceTelemetry>,
+    control: Arc<RecordingControl>,
 ) -> Result<(Client, Arc<Songbird>), serenity::Error> {
     // Voice-state intent supplies the required member identity evidence without
     // privileged message or content intents.
@@ -262,7 +360,7 @@ async fn build_client(
 
     let client = Client::builder(config.token(), intents)
         .event_handler(Handler {
-            voice_manager: Arc::clone(&voice_manager),
+            control,
             telemetry,
             guild_id: config.guild_id,
             channel_id: config.channel_id,
@@ -364,28 +462,40 @@ async fn main() -> anyhow::Result<()> {
     );
     let session_directory = capture_drain.session_directory().to_path_buf();
     let telemetry = Arc::new(VoiceTelemetry::new(capture_sender));
-    let (mut client, voice_manager) = match build_client(&config, Arc::clone(&telemetry)).await {
-        Ok(client) => client,
-        Err(error) => {
-            let message = format!("failed to build the Discord client: {error}");
-            if let Err(stop_error) = capture_drain
-                .stop_after_failure("discord_client", message)
-                .await
-            {
-                eprintln!("recording finalisation also failed: {stop_error}");
+    let control = Arc::new(RecordingControl::new(Arc::clone(&telemetry)));
+    let (mut client, voice_manager) =
+        match build_client(&config, Arc::clone(&telemetry), Arc::clone(&control)).await {
+            Ok(client) => client,
+            Err(error) => {
+                let message = format!("failed to build the Discord client: {error}");
+                if let Err(stop_error) = capture_drain
+                    .stop_after_failure("discord_client", message)
+                    .await
+                {
+                    eprintln!("recording finalisation also failed: {stop_error}");
+                }
+                telemetry.report();
+                return Err(anyhow::Error::new(error).context("failed to build the Discord client"));
             }
-            telemetry.report();
-            return Err(anyhow::Error::new(error).context("failed to build the Discord client"));
-        }
-    };
+        };
     let shard_manager = client.shard_manager.clone();
     let guild_id = config.guild_id;
 
     println!("Connecting to Discord; press Ctrl-C to stop.");
 
-    // Keep the drain in this orchestration scope so gateway termination and
-    // Ctrl-C converge on the same leave -> drain -> gateway-shutdown route.
-    let (gateway_result, recording_failure) = tokio::select! {
+    // Every terminal condition converges on one recording cutoff and teardown.
+    // The join future is owned by this select and is cancelled before cleanup.
+    let (gateway_result, mut recording_failure) = tokio::select! {
+        failure = join_voice(&control, &voice_manager, guild_id, config.channel_id) => {
+            (Ok(()), Some(failure))
+        }
+        failure = control.wait_fault() => {
+            (Ok(()), Some(failure))
+        }
+        _ = telemetry.consumer_closed() => {
+            // stop_capture will observe and persist the actual consumer error.
+            (Ok(()), Some(("capture_terminated", "capture consumer stopped before recording shutdown".to_owned())))
+        }
         signal = tokio::signal::ctrl_c() => {
             match signal {
                 Ok(()) => {
@@ -413,13 +523,26 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    if let Err(error) = voice_manager.remove(guild_id).await {
-        eprintln!("failed to leave the voice channel cleanly: {error}");
+    if let Some(failure) = control.stop() {
+        // Preserve a concurrently observed membership fault even if Ctrl-C
+        // or another select branch won the race.
+        if recording_failure.is_none() {
+            recording_failure = Some(failure);
+        }
     }
+    if voice_manager.get(guild_id).is_some() {
+        if let Err(error) = voice_manager.remove(guild_id).await {
+            let message = format!("failed to leave the voice channel cleanly: {error}");
+            eprintln!("{message}");
+            if recording_failure.is_none() {
+                recording_failure = Some(("voice_leave", message));
+            }
+        }
+    }
+    shard_manager.shutdown_all().await;
 
     let recording_result = stop_capture(capture_drain, recording_failure).await;
     telemetry.report();
-    shard_manager.shutdown_all().await;
 
     let recording_outcome = recording_result.context("recording finalisation failed")?;
     require_clean_recording(recording_outcome)?;
@@ -432,6 +555,34 @@ async fn main() -> anyhow::Result<()> {
     println!("EchoScribe stopped.");
 
     Ok(())
+}
+
+/// Returns only on a failed join; a successful join leaves the other
+/// recording termination branches active without starting another join.
+async fn join_voice(
+    control: &RecordingControl,
+    voice_manager: &Songbird,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+) -> RecordingFailure {
+    control.wait_ready().await;
+    let call = voice_manager.get_or_insert(guild_id);
+    {
+        let mut call = call.lock().await;
+        control.telemetry.register(&mut call);
+    }
+    match voice_manager.join(guild_id, channel_id).await {
+        Ok(_) => {
+            control.joined();
+            println!("Voice connection established for guild {guild_id} and channel {channel_id}.");
+            std::future::pending().await
+        }
+        Err(error) => {
+            let message = format!("failed to join guild {guild_id} channel {channel_id}: {error}");
+            eprintln!("{message}");
+            ("voice_join", message)
+        }
+    }
 }
 
 fn require_clean_recording(recording_outcome: RecordingOutcome) -> Result<()> {
@@ -646,6 +797,71 @@ mod tests {
     use std::{ffi::OsString, path::Path};
 
     use super::*;
+
+    #[test]
+    fn membership_ignores_other_users_and_initial_outside_state() {
+        let mut state = VoiceMembership {
+            bot_id: Some(123),
+            ..Default::default()
+        };
+        assert_eq!(state.observe(456, true), None);
+        assert_eq!(state.observe(123, false), Some(false));
+        assert_eq!(state.observe(123, true), Some(false));
+        assert_eq!(state.observe(123, false), Some(true));
+        state.stopping = true;
+        assert_eq!(state.observe(123, false), Some(false));
+        assert_eq!(state.observe(123, true), Some(false));
+    }
+
+    #[tokio::test]
+    async fn observed_bot_departure_stops_acceptance_and_preserves_first_failure() {
+        let directory = env::temp_dir().join(format!(
+            "echoscribe-membership-cutoff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let participants = participants::ParticipantContext::empty_for_test();
+        let (sender, drain) =
+            capture::start(&directory, "123", "456", 1, &participants, false).unwrap();
+        let session_directory = drain.session_directory().to_path_buf();
+        let telemetry = Arc::new(VoiceTelemetry::new(sender));
+        let control = RecordingControl::new(Arc::clone(&telemetry));
+        let target = ChannelId::new(456);
+
+        control.ready(789);
+        control.wait_ready().await;
+        assert!(control.observe_bot_state(789, Some(target), target));
+        telemetry.observe_user_identity(11, None, None, "before".to_owned());
+        assert!(control.observe_bot_state(789, Some(ChannelId::new(999)), target));
+        telemetry.observe_user_identity(22, None, None, "after".to_owned());
+        assert!(control.observe_bot_state(789, None, target));
+
+        let fault = control.wait_fault().await;
+        assert_eq!(fault.0, "voice_membership");
+        assert!(fault.1.contains("999"));
+        assert_eq!(control.stop(), Some(fault.clone()));
+        let outcome = stop_capture(drain, Some(fault)).await.unwrap();
+        assert!(matches!(outcome, RecordingOutcome::AwaitingOperator { .. }));
+
+        let events = std::fs::read_to_string(session_directory.join("events.ndjson")).unwrap();
+        assert_eq!(events.lines().count(), 1);
+        assert!(events.contains("before"));
+        assert!(!events.contains("after"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn membership_departure_after_successful_join_is_terminal() {
+        let mut state = VoiceMembership {
+            bot_id: Some(123),
+            reached_target: true,
+            ..Default::default()
+        };
+        assert_eq!(state.observe(123, false), Some(true));
+    }
 
     #[test]
     fn no_arguments_uses_default_config() {

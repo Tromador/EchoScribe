@@ -452,17 +452,29 @@ with reason `capture_audio_drop`.
 
 ## 10. Shutdown and track publication
 
-Ctrl-C and gateway termination converge on the same top-level route:
+Ctrl-C, gateway termination, voice join failure, observed departure of the
+recording bot from the configured channel, and capture-consumer termination
+converge on the same top-level route. The main recording task owns the join
+future, so stopping cancels an outstanding join and repeated Ready events
+cannot initiate a second join.
 
-1. request voice leave;
-2. close capture acceptance;
-3. drain all accepted capture records;
-4. drain all accepted FLAC records;
-5. finalise encoders;
-6. flush and synchronise journals/tracks;
-7. publish track dispositions;
-8. publish workflow state;
-9. shut down the gateway.
+1. close callback acceptance at the recording cutoff;
+2. request voice leave if a call exists;
+3. shut down the gateway;
+4. close and drain all accepted capture records;
+5. drain all accepted FLAC records;
+6. finalise encoders;
+7. flush and synchronise journals/tracks;
+8. publish track dispositions;
+9. publish workflow state.
+
+Callbacks completing after the cutoff are not queue drops. The cutoff
+serialises with in-flight callbacks so no new partial voice tick is admitted
+after it. A membership fault sets the cutoff immediately upon observation;
+an intentional leave after shutdown begins is not a membership fault.
+Unexpected consumer termination wakes orchestration without requiring
+Ctrl-C; on ordinary consumer errors, the durable failure recorder is joined
+before the terminal session update.
 
 For each healthy routine track, finalisation performs:
 

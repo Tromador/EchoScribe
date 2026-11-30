@@ -364,14 +364,19 @@ configured voice channel. Press Ctrl-C once when the session is over.
 
 Normal shutdown then:
 
-1. leaves the voice channel;
-2. closes and drains accepted capture records;
-3. finalises healthy routine FLAC encoders;
-4. publishes `tracks.json` and recording state;
-5. builds or reuses the work manifest;
-6. runs one Python transcription worker;
-7. validates every committed result;
-8. publishes the final transcript and marks the session complete.
+1. stops accepting recording callbacks;
+2. leaves the voice channel and shuts down the gateway;
+3. closes and drains accepted capture records;
+4. finalises healthy routine FLAC encoders;
+5. publishes `tracks.json` and recording state;
+6. builds or reuses the work manifest;
+7. runs one Python transcription worker;
+8. validates every committed result;
+9. publishes the final transcript and marks the session complete.
+
+Voice join failure, an observed unexpected move or removal of the recording
+bot, and capture-consumer termination stop recording rather than waiting
+indefinitely for Ctrl-C.
 
 If any required recording or transcription integrity check fails, the command
 returns non-zero and stops at the durable boundary described in `session.json`.

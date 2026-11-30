@@ -29,6 +29,7 @@ const RECENT_SEQUENCES: usize = 4096;
 /// Shared callback telemetry and the capture handle receiving extracted records.
 pub(crate) struct VoiceTelemetry {
     capture: CaptureSender,
+    accepting: Mutex<bool>,
     handlers_registered: AtomicBool,
     speaking_updates: AtomicU64,
     rtp_packets: AtomicU64,
@@ -44,6 +45,7 @@ impl VoiceTelemetry {
     pub(crate) fn new(capture: CaptureSender) -> Self {
         Self {
             capture,
+            accepting: Mutex::new(true),
             handlers_registered: AtomicBool::new(false),
             speaking_updates: AtomicU64::new(0),
             rtp_packets: AtomicU64::new(0),
@@ -54,6 +56,17 @@ impl VoiceTelemetry {
             identity_updates: AtomicU64::new(0),
             streams: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Establish the recording cutoff before requesting voice/gateway teardown.
+    /// An in-flight callback completes under the same lock; subsequent callbacks
+    /// are intentionally ignored, not counted as queue failures.
+    pub(crate) fn stop_accepting(&self) {
+        *self.accepting.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    }
+
+    pub(crate) async fn consumer_closed(&self) {
+        self.capture.consumer_closed().await;
     }
 
     /// Register one handler for every Songbird event EchoScribe consumes.
@@ -133,6 +146,10 @@ impl VoiceTelemetry {
         global_display_name: Option<String>,
         username: String,
     ) {
+        let accepting = self.accepting.lock().unwrap_or_else(|p| p.into_inner());
+        if !*accepting {
+            return;
+        }
         self.identity_updates.fetch_add(1, Ordering::Relaxed);
         self.capture.try_send_user_identity(
             discord_user_id,
@@ -143,7 +160,10 @@ impl VoiceTelemetry {
     }
 
     pub(crate) fn observe_user_disconnected(&self, discord_user_id: u64) {
-        self.capture.try_send_user_disconnected(discord_user_id);
+        let accepting = self.accepting.lock().unwrap_or_else(|p| p.into_inner());
+        if *accepting {
+            self.capture.try_send_user_disconnected(discord_user_id);
+        }
     }
 }
 
@@ -224,6 +244,14 @@ struct TelemetryHandler {
 #[async_trait]
 impl EventHandler for TelemetryHandler {
     async fn act(&self, context: &EventContext<'_>) -> Option<Event> {
+        let accepting = self
+            .telemetry
+            .accepting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !*accepting {
+            return None;
+        }
         match context {
             EventContext::SpeakingStateUpdate(update) => {
                 self.telemetry
