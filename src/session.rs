@@ -260,26 +260,27 @@ impl SessionRecord {
             ));
         }
 
-        for (name, description, expected_path, expected_format) in [
-            (
-                "packets",
-                &self.files.packets,
-                PACKET_JOURNAL_FILE_NAME,
-                crate::journal::FORMAT_VERSION,
-            ),
-            (
-                "playout",
-                &self.files.playout,
-                PLAYOUT_JOURNAL_FILE_NAME,
-                crate::playout::FORMAT_VERSION,
-            ),
-        ] {
-            validate_relative_artifact_path(name, &description.path)?;
-            if description.path != expected_path || description.format != expected_format {
-                return Err(invalid_data(format!(
-                    "session file {name} must be {expected_path:?} format {expected_format}"
-                )));
-            }
+        validate_relative_artifact_path("packets", &self.files.packets.path)?;
+        if self.files.packets.path != PACKET_JOURNAL_FILE_NAME
+            || self.files.packets.format != crate::journal::FORMAT_VERSION
+        {
+            return Err(invalid_data(format!(
+                "session file packets must be {PACKET_JOURNAL_FILE_NAME:?} format {}",
+                crate::journal::FORMAT_VERSION
+            )));
+        }
+        validate_relative_artifact_path("playout", &self.files.playout.path)?;
+        if self.files.playout.path != PLAYOUT_JOURNAL_FILE_NAME
+            || !matches!(
+                self.files.playout.format,
+                crate::playout::PREVIOUS_FORMAT_VERSION | crate::playout::FORMAT_VERSION
+            )
+        {
+            return Err(invalid_data(format!(
+                "session file playout must be {PLAYOUT_JOURNAL_FILE_NAME:?} format {} or {}",
+                crate::playout::PREVIOUS_FORMAT_VERSION,
+                crate::playout::FORMAT_VERSION
+            )));
         }
         validate_relative_artifact_path("participants", &self.files.participants.path)?;
         if self.files.participants.path != PARTICIPANT_SNAPSHOT_FILE_NAME
@@ -1245,7 +1246,10 @@ mod tests {
         assert_eq!(store.record().discord.guild_id, "123");
         assert_eq!(store.record().discord.channel_id, "456");
         assert_eq!(store.record().files.packets.format, 1);
-        assert_eq!(store.record().files.playout.format, 2);
+        assert_eq!(
+            store.record().files.playout.format,
+            crate::playout::FORMAT_VERSION
+        );
         assert_eq!(store.record().files.events.format, EVENT_FORMAT_VERSION);
         assert_eq!(store.record().files.participants.path, "participants.toml");
         assert_eq!(store.record().files.participants.format, 1);
@@ -1292,6 +1296,7 @@ mod tests {
         let store = create_store(&directory, &participants);
         let mut record = store.record().clone();
         record.format = PREVIOUS_SESSION_FORMAT_VERSION;
+        record.files.playout.format = crate::playout::PREVIOUS_FORMAT_VERSION;
         record.files.events.format = LEGACY_EVENT_FORMAT_VERSION;
         fs::write(
             directory.join(SESSION_FILE_NAME),
@@ -1302,6 +1307,10 @@ mod tests {
         let reloaded = SessionStore::load(&directory).unwrap();
 
         assert_eq!(reloaded.record().format, PREVIOUS_SESSION_FORMAT_VERSION);
+        assert_eq!(
+            reloaded.record().files.playout.format,
+            crate::playout::PREVIOUS_FORMAT_VERSION
+        );
         assert_eq!(reloaded.record().files.work_items, None);
         assert_eq!(
             reloaded.record().files.events.format,

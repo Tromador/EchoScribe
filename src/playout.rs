@@ -8,7 +8,8 @@ use std::io::{self, ErrorKind, Read, Write};
 
 const MAGIC: &[u8; 8] = b"ECHOPLY\0";
 const LEGACY_FORMAT_VERSION: u16 = 1;
-pub(crate) const FORMAT_VERSION: u16 = 2;
+pub(crate) const PREVIOUS_FORMAT_VERSION: u16 = 2;
+pub(crate) const FORMAT_VERSION: u16 = 3;
 const FILE_HEADER_LENGTH: u16 = 12;
 const RECORD_BODY_LENGTH_V1: usize = 23;
 const RECORD_BODY_LENGTH_V2: usize = 31;
@@ -47,6 +48,20 @@ pub(crate) enum ReadRecord {
     Record(PlayoutRecord),
     EndOfFile,
     TruncatedTail,
+}
+
+/// Format 3 retains the format-2 record layout but identifies corrected
+/// routine PCM alignment and one-tick loss concealment.
+pub(crate) fn uses_absolute_alignment(format: u16) -> bool {
+    format >= 3
+}
+
+pub(crate) fn routine_sample_count(format: u16, is_loss: bool, samples: usize) -> usize {
+    if uses_absolute_alignment(format) && is_loss {
+        samples.min(crate::diagnostics::SAMPLES_PER_TICK as usize)
+    } else {
+        samples
+    }
 }
 
 pub(crate) fn write_file_header(writer: &mut impl Write) -> io::Result<()> {
@@ -110,10 +125,13 @@ pub(crate) fn read_file_header(reader: &mut impl Read) -> io::Result<u16> {
         return Err(invalid_data("playout journal has an invalid magic value"));
     }
 
-    // Format 2 adds decoded-sample count and Opus bounds. Format 1 remains
-    // readable for sessions captured before that evidence existed.
+    // Format 2 adds Opus bounds. Format 3 retains that layout but marks
+    // corrected derived-track semantics. Format 1 remains readable.
     let version = u16::from_le_bytes([header[8], header[9]]);
-    if !matches!(version, LEGACY_FORMAT_VERSION | FORMAT_VERSION) {
+    if !matches!(
+        version,
+        LEGACY_FORMAT_VERSION | PREVIOUS_FORMAT_VERSION | FORMAT_VERSION
+    ) {
         return Err(invalid_data(format!(
             "unsupported playout journal version {version}"
         )));
@@ -142,7 +160,7 @@ pub(crate) fn read_record(reader: &mut impl Read, format_version: u16) -> io::Re
 
     let expected_body_length = match format_version {
         LEGACY_FORMAT_VERSION => RECORD_BODY_LENGTH_V1,
-        FORMAT_VERSION => RECORD_BODY_LENGTH_V2,
+        PREVIOUS_FORMAT_VERSION | FORMAT_VERSION => RECORD_BODY_LENGTH_V2,
         version => {
             return Err(invalid_data(format!(
                 "unsupported playout journal version {version}"
@@ -163,7 +181,7 @@ pub(crate) fn read_record(reader: &mut impl Read, format_version: u16) -> io::Re
 
     let sequence = u16::from_le_bytes(body[13..15].try_into().expect("fixed sequence slice"));
     let timestamp = u32::from_le_bytes(body[15..19].try_into().expect("fixed RTP timestamp slice"));
-    let opus_payload = if format_version == FORMAT_VERSION {
+    let opus_payload = if matches!(format_version, PREVIOUS_FORMAT_VERSION | FORMAT_VERSION) {
         let start = u32::from_le_bytes(body[23..27].try_into().expect("fixed payload-start slice"));
         let end = u32::from_le_bytes(body[27..31].try_into().expect("fixed payload-end slice"));
         if start == 0 && end == 0 {
@@ -242,6 +260,36 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn routine_loss_is_bounded_only_for_corrected_formats() {
+        assert_eq!(routine_sample_count(1, true, 1920), 1920);
+        assert_eq!(routine_sample_count(2, true, 1920), 1920);
+        assert_eq!(routine_sample_count(FORMAT_VERSION, true, 1920), 960);
+        assert_eq!(routine_sample_count(FORMAT_VERSION, false, 1920), 1920);
+        assert_eq!(routine_sample_count(FORMAT_VERSION, true, 480), 480);
+    }
+
+    #[test]
+    fn previous_format_two_remains_readable() {
+        let record = PlayoutRecord {
+            tick: 10,
+            ssrc: 123,
+            decision: PlayoutDecision::Loss,
+            decoded_samples: 1920,
+        };
+        let mut bytes = Vec::new();
+        write_file_header(&mut bytes).unwrap();
+        bytes[8..10].copy_from_slice(&PREVIOUS_FORMAT_VERSION.to_le_bytes());
+        write_record(&mut bytes, &record).unwrap();
+        let mut reader = bytes.as_slice();
+        let format = read_file_header(&mut reader).unwrap();
+        assert_eq!(format, PREVIOUS_FORMAT_VERSION);
+        assert_eq!(
+            read_record(&mut reader, format).unwrap(),
+            ReadRecord::Record(record)
+        );
+    }
 
     #[test]
     fn packet_and_loss_records_round_trip() {

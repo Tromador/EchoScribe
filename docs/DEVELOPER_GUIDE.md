@@ -414,7 +414,8 @@ re-armed only after depth falls below 50%.
 One managed encoder loop owns writers keyed by Discord user. Each writer:
 
 - starts as `tracks/user-<id>.flac.part`;
-- inserts leading and internal silence from session ticks;
+- inserts leading and internal silence to reach the absolute session sample
+  position of each frame;
 - accepts successive SSRCs belonging to the same user;
 - retains SSRC provenance;
 - is never restarted after terminal continuity or encoder failure.
@@ -422,6 +423,19 @@ One managed encoder loop owns writers keyed by Discord user. Each writer:
 Routine tracks are aligned mono 48 kHz FLAC sourced from 16-bit PCM and are
 written incrementally during recording. Normal creation does not require a
 whole-session post-recording export.
+
+Playout journal format 3 retains the format-2 binary record layout and raw
+decoded sample counts, but specifies absolute routine-track alignment. At tick
+`t` a frame starts at sample `t * 960`. Loss concealment contributes at most
+960 samples to routine PCM, regardless of the larger buffer returned by the
+voice library. Genuine decoded packets retain their complete sample counts.
+An overlap with previously written audio is a track continuity fault, not a
+reason to silently truncate speech. Diagnostic SSRC output retains raw PCM.
+
+Existing format-2 sessions retain their historical routine-track alignment
+and loss-concealment lengths when recovering or rebuilding work items. The
+journal header and session declaration must agree; a format-2 journal is not
+automatically converted to format 3.
 
 Queue-full rejection abandons only the user whose frame was rejected. A
 decoded-audio rejection at the earlier shared ingress cannot safely attribute
@@ -470,6 +484,11 @@ publication. `verify` provides the explicit expensive whole-file check.
    authoritative `decoded_samples` duration for loss decisions;
 5. require decoded sample counts to agree with playout authority;
 6. expose session tick and elapsed-time evidence to the selected writer.
+
+Routine recovery decodes the full recorded loss duration before bounding its
+format-3 PCM contribution, preserving decoder state for subsequent packets.
+Work-item activity uses the same bounded duration and alignment calculation as
+routine track generation.
 
 Routine recovery adds the timestamped mapping timeline from `events.ndjson` and
 merges every selected user's SSRCs into one aligned FLAC. It records started and

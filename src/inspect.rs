@@ -361,10 +361,14 @@ fn validate_playout_description(description: &FileDescription) -> Result<()> {
             PLAYOUT_JOURNAL_FILE_NAME
         );
     }
-    if !matches!(description.format, 1 | playout::FORMAT_VERSION) {
+    if !matches!(
+        description.format,
+        1 | playout::PREVIOUS_FORMAT_VERSION | playout::FORMAT_VERSION
+    ) {
         bail!(
-            "session manifest playout format is {}; expected 1 or {}",
+            "session manifest playout format is {}; expected 1, {} or {}",
             description.format,
+            playout::PREVIOUS_FORMAT_VERSION,
             playout::FORMAT_VERSION
         );
     }

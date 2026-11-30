@@ -453,8 +453,11 @@ The important roles are:
 | `transcript.txt` | Final rebuildable human-readable transcript. |
 | `worker.lock` | Incidental operating-system coordination file, not evidence that a worker is currently alive. |
 
-Every routine FLAC is mono, 48 kHz, and sourced from 16-bit PCM. Silence is
-inserted so tracks share one session timeline.
+Every routine FLAC is mono, 48 kHz, and sourced from 16-bit PCM. New recordings
+use absolute sample positions on a shared session timeline. Oversized
+packet-loss concealment buffers do not extend that timeline. Existing
+recordings retain their original track positioning and remain usable without
+conversion.
 
 Do not delete the journals merely because the FLACs or transcript exist if you
 want to retain recording-recovery capability.

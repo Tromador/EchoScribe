@@ -22,11 +22,12 @@ use flac_codec::{
 };
 
 use crate::{
+    alignment::frame_span,
     artifacts::TRACK_DIRECTORY_NAME,
     diagnostics::{CHANNELS, DecodedFrame, SAMPLE_RATE, SAMPLES_PER_TICK},
     identity::POST_DISCONNECT_GRACE_NANOS,
     operation_lease::SessionOperationLease,
-    recover,
+    playout, recover,
     session::{
         EVENT_FORMAT_VERSION, LEGACY_EVENT_FORMAT_VERSION, SessionEvent, SessionFiles,
         SessionStore, WorkflowState,
@@ -186,7 +187,11 @@ fn recover_selected(
     tail_recovered_users.sort_unstable();
     let track_directory = session_directory.join(TRACK_DIRECTORY_NAME);
     fs::create_dir_all(&track_directory)?;
-    let mut output = RecoveredTracks::new(&track_directory, target_set);
+    let mut output = RecoveredTracks::new(
+        &track_directory,
+        target_set,
+        playout::uses_absolute_alignment(files.playout.format),
+    );
 
     let summary = recover::replay_session_files(session_directory, files, |frame| {
         let Some(user_id) = timeline.user_at(frame.ssrc, frame.elapsed_nanos) else {
@@ -560,14 +565,16 @@ struct RecoveredTracks {
     directory: PathBuf,
     targets: HashSet<u64>,
     tracks: HashMap<u64, RecoveryTrackWriter>,
+    absolute_alignment: bool,
 }
 
 impl RecoveredTracks {
-    fn new(directory: &Path, targets: HashSet<u64>) -> Self {
+    fn new(directory: &Path, targets: HashSet<u64>, absolute_alignment: bool) -> Self {
         Self {
             directory: directory.to_path_buf(),
             targets,
             tracks: HashMap::new(),
+            absolute_alignment,
         }
     }
 
@@ -584,7 +591,7 @@ impl RecoveredTracks {
         self.tracks
             .get_mut(&user_id)
             .expect("recovery writer was inserted above")
-            .write_frame(frame)?;
+            .write_frame(frame, self.absolute_alignment)?;
         Ok(())
     }
 
@@ -645,22 +652,15 @@ impl RecoveryTrackWriter {
         })
     }
 
-    fn write_frame(&mut self, frame: DecodedFrame) -> Result<()> {
-        if frame.tick < self.next_tick {
-            bail!(
-                "recovered audio tick {} for SSRC {} overlaps an earlier frame ending at tick {}",
-                frame.tick,
-                frame.ssrc,
-                self.next_tick.saturating_sub(1)
-            );
-        }
-
-        let silence_samples = frame
-            .tick
-            .saturating_sub(self.next_tick)
-            .checked_mul(SAMPLES_PER_TICK)
-            .ok_or_else(|| anyhow!("recovered FLAC silence length overflow"))?;
-        self.write_silence(silence_samples)?;
+    fn write_frame(&mut self, frame: DecodedFrame, absolute_alignment: bool) -> Result<()> {
+        let span = frame_span(
+            absolute_alignment,
+            frame.tick,
+            self.next_tick,
+            self.length_samples,
+            frame.samples.len() as u64,
+        )?;
+        self.write_silence(span.silence)?;
         self.sample_buffer.clear();
         self.sample_buffer
             .extend(frame.samples.iter().map(|sample| i32::from(*sample)));
@@ -670,11 +670,7 @@ impl RecoveryTrackWriter {
             .write(&self.sample_buffer)
             .map_err(io::Error::other)?;
 
-        self.length_samples = self
-            .length_samples
-            .checked_add(silence_samples)
-            .and_then(|length| length.checked_add(frame.samples.len() as u64))
-            .ok_or_else(|| anyhow!("recovered FLAC sample count overflow"))?;
+        self.length_samples = span.source_end;
         self.next_tick = frame
             .tick
             .checked_add(1)
@@ -843,6 +839,39 @@ mod tests {
             SessionStore::load(&directory).unwrap().record().state,
             WorkflowState::AwaitingOperator
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovered_loss_and_work_activity_use_the_same_bounded_samples() {
+        let directory = fixture("oversized-loss", &[(11, 100)]);
+        let mut bytes = Vec::new();
+        playout::write_file_header(&mut bytes).unwrap();
+        for tick in [10, 11] {
+            playout::write_record(
+                &mut bytes,
+                &PlayoutRecord {
+                    tick,
+                    ssrc: 100,
+                    decision: PlayoutDecision::Loss,
+                    decoded_samples: 1920,
+                },
+            )
+            .unwrap();
+        }
+        fs::write(directory.join(PLAYOUT_JOURNAL_FILE_NAME), bytes).unwrap();
+        run(&directory, &[]).unwrap();
+
+        let manifest = TrackManifest::read(&directory.join(TRACK_MANIFEST_FILE_NAME)).unwrap();
+        assert_eq!(manifest.tracks[0].length_samples, 12 * SAMPLES_PER_TICK);
+        let session = SessionStore::load(&directory).unwrap();
+        let mut activity_samples = Vec::new();
+        recover::replay_activity_session_files(&directory, &session.record().files, |activity| {
+            activity_samples.push(activity.decoded_samples);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(activity_samples, [960, 960]);
         fs::remove_dir_all(directory).unwrap();
     }
 

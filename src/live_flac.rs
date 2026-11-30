@@ -22,6 +22,7 @@ use tokio::{
 };
 
 use crate::{
+    alignment::frame_span,
     diagnostics::{CHANNELS, SAMPLE_RATE, SAMPLES_PER_TICK},
     identity::ResolvedFrame,
 };
@@ -445,24 +446,19 @@ impl Track {
     }
 
     fn write_frame(&mut self, frame: &ResolvedFrame) -> io::Result<()> {
-        if frame.tick < self.next_tick {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "audio tick {} for user {} arrived after tick {}",
-                    frame.tick,
-                    frame.discord_user_id,
-                    self.next_tick - 1
-                ),
-            ));
-        }
-
-        // Every user track begins at session tick zero. Silence represents both
-        // leading time and gaps between frames or replacement SSRCs.
-        let missing_ticks = frame.tick - self.next_tick;
-        let silence_samples = missing_ticks
-            .checked_mul(SAMPLES_PER_TICK)
-            .ok_or_else(|| io::Error::other("live FLAC silence length overflow"))?;
+        // Every user track begins at session sample zero.
+        let written = self
+            .source_samples
+            .checked_add(self.inserted_silence_samples)
+            .ok_or_else(|| io::Error::other("live FLAC length overflow"))?;
+        let span = frame_span(
+            true,
+            frame.tick,
+            self.next_tick,
+            written,
+            frame.samples.len() as u64,
+        )?;
+        let silence_samples = span.silence;
         self.write_silence(silence_samples)?;
         self.sample_buffer.clear();
         self.sample_buffer
@@ -584,6 +580,40 @@ mod tests {
         assert!(samples[2880..3840].iter().all(|sample| *sample == 0));
         assert!(samples[3840..].iter().all(|sample| *sample == 200));
 
+        fs::remove_dir_all(session).unwrap();
+    }
+
+    #[tokio::test]
+    async fn variable_frame_lengths_do_not_displace_later_speech() {
+        let session = test_directory("variable-alignment");
+        fs::create_dir(session.join("tracks")).unwrap();
+        let mut stage = LiveFlacStage::start(&session);
+        for frame in [
+            frame(11, 100, 0, 480, 10),
+            frame(11, 100, 1, 1920, 20),
+            frame(11, 100, 4, 960, 30),
+            frame(22, 200, 4, 960, 40),
+        ] {
+            assert!(stage.try_send(frame).is_none());
+        }
+        let report = stage.stop().await;
+        assert!(report.summary.failures.is_empty());
+        for track in report.summary.tracks {
+            let mut reader = FlacSampleReader::open(&track.path).unwrap();
+            let mut pcm = Vec::new();
+            reader.read_to_end(&mut pcm).unwrap();
+            assert_eq!(pcm.len(), 4800);
+            if track.discord_user_id == 11 {
+                assert!(pcm[..480].iter().all(|s| *s == 10));
+                assert!(pcm[480..960].iter().all(|s| *s == 0));
+                assert!(pcm[960..2880].iter().all(|s| *s == 20));
+                assert!(pcm[2880..3840].iter().all(|s| *s == 0));
+                assert!(pcm[3840..].iter().all(|s| *s == 30));
+            } else {
+                assert!(pcm[..3840].iter().all(|s| *s == 0));
+                assert!(pcm[3840..].iter().all(|s| *s == 40));
+            }
+        }
         fs::remove_dir_all(session).unwrap();
     }
 

@@ -130,7 +130,7 @@ enum CaptureRecord {
     Packet(PacketRecord),
     Event(SessionEvent),
     Playout(PlayoutRecord),
-    Audio(DecodedFrame),
+    Audio(DecodedFrame, bool),
     RoutingTick { tick: u64, elapsed_nanos: u64 },
 }
 
@@ -362,15 +362,18 @@ impl CaptureSender {
     }
 
     /// Submit decoded mono PCM still keyed by its transport SSRC.
-    pub(crate) fn try_send_audio(&self, tick: u64, ssrc: u32, samples: Vec<i16>) {
+    pub(crate) fn try_send_audio(&self, tick: u64, ssrc: u32, samples: Vec<i16>, is_loss: bool) {
         let elapsed_nanos =
             u64::try_from(self.session_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.try_send_record(CaptureRecord::Audio(DecodedFrame {
-            elapsed_nanos,
-            tick,
-            ssrc,
-            samples,
-        }));
+        self.try_send_record(CaptureRecord::Audio(
+            DecodedFrame {
+                elapsed_nanos,
+                tick,
+                ssrc,
+                samples,
+            },
+            is_loss,
+        ));
     }
 
     pub(crate) fn try_send_playout(
@@ -401,7 +404,7 @@ impl CaptureSender {
         // authoritative event/playout loss from derived decoded-audio loss.
         let is_event = matches!(&record, CaptureRecord::Event(_));
         let is_playout = matches!(&record, CaptureRecord::Playout(_));
-        let is_audio = matches!(&record, CaptureRecord::Audio(_));
+        let is_audio = matches!(&record, CaptureRecord::Audio(..));
         let depth_after_send = self.sender.max_capacity() - self.sender.capacity() + 1;
 
         match self.sender.try_send(record) {
@@ -831,13 +834,20 @@ fn write_and_observe(
             playout::write_record(playout_writer, &record)?;
             summary.playout_records += 1;
         }
-        CaptureRecord::Audio(frame) => {
+        CaptureRecord::Audio(mut frame, is_loss) => {
             summary.audio_samples += frame.samples.len() as u64;
             if let Err(error) = diagnostic_writer.write_frame(&frame) {
                 summary.diagnostic_failures += 1;
                 eprintln!("Diagnostic WAV abandoned; authoritative capture continues: {error}");
             }
             summary.audio_frames += 1;
+            // Preserve raw diagnostic PCM and journal evidence; routine tracks
+            // admit at most one playout tick of synthetic loss concealment.
+            frame.samples.truncate(playout::routine_sample_count(
+                playout::FORMAT_VERSION,
+                is_loss,
+                frame.samples.len(),
+            ));
             let actions = identity_router.route_frame(frame);
             apply_routing_actions(event_writer, live_flac, failure_sender, summary, actions)?;
         }
@@ -1643,6 +1653,7 @@ role = "chair"
             10,
             123,
             vec![321; crate::diagnostics::SAMPLES_PER_TICK as usize],
+            false,
         );
         sender.try_send_user_disconnected(789);
         let outcome = drain.stop().await.unwrap();
@@ -1803,6 +1814,53 @@ role = "chair"
     }
 
     #[tokio::test]
+    async fn oversized_loss_preserves_journal_and_diagnostic_evidence_without_track_drift() {
+        let output_directory = env::temp_dir().join(format!(
+            "echoscribe-loss-alignment-test-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let participants = ParticipantContext::empty_for_test();
+        let (sender, drain) =
+            start(&output_directory, "123", "456", 1, &participants, true).unwrap();
+        let session_path = drain.session_directory().to_path_buf();
+        sender.try_send_speaker_mapping(123, Some("789".into()), 1);
+        sender.try_send_playout(0, 123, None, 1920);
+        sender.try_send_audio(0, 123, vec![10; 1920], true);
+        sender.try_send_playout(1, 123, None, 960);
+        sender.try_send_audio(1, 123, vec![20; 960], true);
+        assert_eq!(
+            drain.stop().await.unwrap(),
+            RecordingOutcome::ReadyForTranscription
+        );
+
+        let bytes = fs::read(session_path.join(PLAYOUT_JOURNAL_FILE_NAME)).unwrap();
+        let mut reader = bytes.as_slice();
+        let format = read_playout_file_header(&mut reader).unwrap();
+        let ReadPlayoutRecord::Record(record) = read_playout_record(&mut reader, format).unwrap()
+        else {
+            panic!("expected raw loss record");
+        };
+        assert_eq!(record.decoded_samples, 1920);
+
+        let mut wav =
+            hound::WavReader::open(session_path.join("diagnostics/ssrc-123.wav")).unwrap();
+        assert_eq!(wav.samples::<i16>().count(), 2880);
+        let mut flac =
+            flac_codec::decode::FlacSampleReader::open(session_path.join("tracks/user-789.flac"))
+                .unwrap();
+        let mut pcm = Vec::new();
+        flac.read_to_end(&mut pcm).unwrap();
+        assert_eq!(pcm.len(), 1920);
+        assert!(pcm[..960].iter().all(|s| *s == 10));
+        assert!(pcm[960..].iter().all(|s| *s == 20));
+        fs::remove_dir_all(output_directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn global_routing_tick_abandons_a_silent_unresolved_ssrc() {
         let output_directory = env::temp_dir().join(format!(
             "echoscribe-routing-expiry-test-{}-{}",
@@ -1821,6 +1879,7 @@ role = "chair"
             10,
             999,
             vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize],
+            false,
         );
         sender.try_advance_routing_tick(260);
         let outcome = drain.stop().await.unwrap();
@@ -1874,12 +1933,14 @@ role = "chair"
             10,
             123,
             vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize],
+            false,
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
         sender.try_send_audio(
             11,
             123,
             vec![2; crate::diagnostics::SAMPLES_PER_TICK as usize],
+            false,
         );
         let outcome = drain.stop().await.unwrap();
         assert_eq!(
@@ -2162,6 +2223,7 @@ role = "chair"
             10,
             123,
             vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize],
+            false,
         );
         drain.metrics.full_drops.fetch_add(1, Ordering::Relaxed);
         drain.metrics.audio_drops.fetch_add(1, Ordering::Relaxed);

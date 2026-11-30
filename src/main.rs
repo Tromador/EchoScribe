@@ -4,6 +4,7 @@
 //! both feed the capture boundary. Recovery and inspection avoid the live
 //! Discord path entirely.
 
+mod alignment;
 mod artifacts;
 mod capture;
 mod config;

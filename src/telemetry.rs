@@ -311,9 +311,12 @@ impl EventHandler for TelemetryHandler {
 
                     if let Some(samples) = &voice.decoded_voice {
                         decoded_frames += 1;
-                        self.telemetry
-                            .capture
-                            .try_send_audio(tick_index, *ssrc, samples.clone());
+                        self.telemetry.capture.try_send_audio(
+                            tick_index,
+                            *ssrc,
+                            samples.clone(),
+                            packet.is_none(),
+                        );
                     }
                 }
                 self.telemetry.capture.try_advance_routing_tick(tick_index);

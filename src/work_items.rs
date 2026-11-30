@@ -17,15 +17,16 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
+    alignment::frame_span,
     artifacts::{
         LEGACY_WORK_ITEM_MANIFEST_FORMAT_VERSION, TRANSCRIPTION_DIRECTORY_NAME,
         WORK_ITEM_MANIFEST_FILE_NAME, WORK_ITEM_MANIFEST_FORMAT_VERSION,
     },
     config::SegmentationConfig,
-    diagnostics::{SAMPLE_RATE, SAMPLES_PER_TICK},
+    diagnostics::SAMPLE_RATE,
     operation_lease::SessionOperationLease,
     participants::{ParticipantContext, TranscriptNameSource},
-    recover,
+    playout, recover,
     routine_recovery::MappingTimeline,
     session::{SessionRecord, SessionStore, WorkflowState},
     stage::{StageError, StageResult},
@@ -411,7 +412,11 @@ fn build_items_from_authority(
         );
     }
 
-    let candidates = build_candidate_ranges(attributed_frames, merge_gap_ms)?;
+    let candidates = build_candidate_ranges(
+        attributed_frames,
+        merge_gap_ms,
+        playout::uses_absolute_alignment(record.files.playout.format),
+    )?;
     validate_source_alignment(&candidates, &tracks)?;
     let refined = refiner.refine(candidates)?;
     materialise_work_items(record.session_id.as_str(), refined, &tracks, &participants)
@@ -478,56 +483,37 @@ fn validate_tracks(
 fn build_candidate_ranges(
     frames: Vec<AttributedFrame>,
     merge_gap_ms: u64,
+    absolute_alignment: bool,
 ) -> Result<Vec<CandidateRange>> {
     let merge_gap_samples = merge_gap_ms
         .checked_mul(SAMPLES_PER_MILLISECOND)
         .ok_or_else(|| anyhow!("segmentation.merge_gap_ms is too large"))?;
     let mut users = HashMap::<u64, UserAlignment>::new();
 
-    // Replay order matches the live writer input order. Simulating its silence
-    // insertion keeps source offsets exact even after nonstandard frame sizes.
+    // Match the alignment convention used by the session's routine FLACs.
     for frame in frames {
         let alignment = users.entry(frame.discord_user_id).or_default();
-        if frame.tick < alignment.next_tick {
-            bail!(
-                "playout tick {} for Discord user {} follows tick {}",
-                frame.tick,
-                frame.discord_user_id,
-                alignment.next_tick - 1
-            );
-        }
-
-        let missing_ticks = frame.tick - alignment.next_tick;
-        let inserted_silence = missing_ticks
-            .checked_mul(SAMPLES_PER_TICK)
-            .ok_or_else(|| anyhow!("aligned source offset overflow"))?;
-        let source_start_sample = alignment
-            .output_samples
-            .checked_add(inserted_silence)
-            .ok_or_else(|| anyhow!("aligned source offset overflow"))?;
-        let source_end_sample = source_start_sample
-            .checked_add(frame.samples)
-            .ok_or_else(|| anyhow!("aligned source range overflow"))?;
-        let start_sample = frame
-            .tick
-            .checked_mul(SAMPLES_PER_TICK)
-            .ok_or_else(|| anyhow!("session range offset overflow"))?;
-        let end_sample = start_sample
-            .checked_add(frame.samples)
-            .ok_or_else(|| anyhow!("session range overflow"))?;
+        let span = frame_span(
+            absolute_alignment,
+            frame.tick,
+            alignment.next_tick,
+            alignment.output_samples,
+            frame.samples,
+        )
+        .with_context(|| format!("audio alignment for Discord user {}", frame.discord_user_id))?;
 
         alignment.ranges.push(CandidateRange {
             discord_user_id: frame.discord_user_id,
-            start_sample,
-            end_sample,
-            source_start_sample,
-            source_end_sample,
+            start_sample: span.start,
+            end_sample: span.end,
+            source_start_sample: span.source_start,
+            source_end_sample: span.source_end,
         });
         alignment.next_tick = frame
             .tick
             .checked_add(1)
             .ok_or_else(|| anyhow!("playout tick overflow"))?;
-        alignment.output_samples = source_end_sample;
+        alignment.output_samples = span.source_end;
     }
 
     let mut merged = Vec::new();
@@ -867,6 +853,7 @@ mod tests {
             PLAYOUT_JOURNAL_FILE_NAME, TRACK_DIRECTORY_NAME, TRANSCRIPTION_RESULTS_PATH,
             WORK_ITEM_MANIFEST_PATH,
         },
+        diagnostics::SAMPLES_PER_TICK,
         journal,
         playout::{self, PlayoutDecision, PlayoutRecord},
         session::{
@@ -887,7 +874,8 @@ mod tests {
     #[test]
     fn nearby_same_user_runs_merge_and_long_gaps_do_not() {
         let ranges =
-            build_candidate_ranges(vec![frame(11, 10), frame(11, 20), frame(11, 80)], 750).unwrap();
+            build_candidate_ranges(vec![frame(11, 10), frame(11, 20), frame(11, 80)], 750, true)
+                .unwrap();
 
         assert_eq!(ranges.len(), 2);
         assert_eq!(ranges[0].discord_user_id, 11);
@@ -898,7 +886,7 @@ mod tests {
 
     #[test]
     fn one_frame_of_short_speech_is_retained() {
-        let ranges = build_candidate_ranges(vec![frame(11, 10)], 750).unwrap();
+        let ranges = build_candidate_ranges(vec![frame(11, 10)], 750, true).unwrap();
 
         assert_eq!(ranges.len(), 1);
         assert_eq!(
@@ -911,7 +899,7 @@ mod tests {
     fn ssrc_independent_frames_for_one_user_share_one_range() {
         // SSRC attribution has already resolved before this boundary; the
         // stable user ID is the only grouping key.
-        let ranges = build_candidate_ranges(vec![frame(11, 10), frame(11, 11)], 750).unwrap();
+        let ranges = build_candidate_ranges(vec![frame(11, 10), frame(11, 11)], 750, true).unwrap();
 
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].discord_user_id, 11);
@@ -919,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn nonstandard_frames_preserve_exact_source_offsets() {
+    fn legacy_nonstandard_frames_preserve_existing_source_offsets() {
         let ranges = build_candidate_ranges(
             vec![
                 AttributedFrame {
@@ -930,6 +918,7 @@ mod tests {
                 frame(11, 11),
             ],
             750,
+            false,
         )
         .unwrap();
 
@@ -943,8 +932,34 @@ mod tests {
     }
 
     #[test]
+    fn corrected_nonstandard_frames_have_absolute_source_offsets() {
+        let ranges = build_candidate_ranges(
+            vec![
+                AttributedFrame {
+                    discord_user_id: 11,
+                    tick: 10,
+                    samples: 480,
+                },
+                AttributedFrame {
+                    discord_user_id: 11,
+                    tick: 11,
+                    samples: 1920,
+                },
+                frame(11, 14),
+            ],
+            750,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].source_start_sample, 10 * SAMPLES_PER_TICK);
+        assert_eq!(ranges[0].source_end_sample, 15 * SAMPLES_PER_TICK);
+        assert_eq!(ranges[0].end_sample, ranges[0].source_end_sample);
+    }
+
+    #[test]
     fn reconstructed_source_length_must_match_aligned_track() {
-        let ranges = build_candidate_ranges(vec![frame(11, 10)], 750).unwrap();
+        let ranges = build_candidate_ranges(vec![frame(11, 10)], 750, true).unwrap();
         let manifest = TrackManifest::new(
             "session-source-length".to_owned(),
             vec![TrackDescription::new(
@@ -993,7 +1008,8 @@ mod tests {
 
     #[test]
     fn refinement_interface_can_be_substituted_without_changing_builder() {
-        let candidates = build_candidate_ranges(vec![frame(11, 10), frame(11, 11)], 750).unwrap();
+        let candidates =
+            build_candidate_ranges(vec![frame(11, 10), frame(11, 11)], 750, true).unwrap();
         let refined = SplitRefiner.refine(candidates).unwrap();
 
         assert_eq!(refined.len(), 2);

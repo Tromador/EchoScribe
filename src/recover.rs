@@ -162,6 +162,7 @@ pub(crate) fn replay_session(
     replay_paths(
         &session_directory.join(PACKET_JOURNAL_FILE_NAME),
         &session_directory.join(PLAYOUT_JOURNAL_FILE_NAME),
+        None,
         observe_frame,
     )
 }
@@ -174,6 +175,7 @@ pub(crate) fn replay_session_files(
     replay_paths(
         &session_directory.join(&files.packets.path),
         &session_directory.join(&files.playout.path),
+        Some(files.playout.format),
         observe_frame,
     )
 }
@@ -201,6 +203,12 @@ pub(crate) fn replay_activity_session_files(
         )
     })?;
 
+    if playout_format != files.playout.format {
+        bail!(
+            "playout journal format {playout_format} does not match session authority {}",
+            files.playout.format
+        );
+    }
     let mut summary = RecoverySummary {
         packet_records: packet_index.records,
         truncated_packet_tail: packet_index.truncated_tail,
@@ -230,6 +238,11 @@ pub(crate) fn replay_activity_session_files(
             continue;
         }
 
+        let routine_samples = playout::routine_sample_count(
+            playout_format,
+            matches!(&record.decision, PlayoutDecision::Loss),
+            record.decoded_samples as usize,
+        );
         let elapsed_nanos = match record.decision {
             PlayoutDecision::Loss => {
                 summary.loss_decisions += 1;
@@ -269,7 +282,7 @@ pub(crate) fn replay_activity_session_files(
             elapsed_nanos,
             tick: record.tick,
             ssrc: record.ssrc,
-            decoded_samples: record.decoded_samples,
+            decoded_samples: routine_samples as u32,
         })?;
     }
 
@@ -279,6 +292,7 @@ pub(crate) fn replay_activity_session_files(
 fn replay_paths(
     packets_path: &Path,
     playout_path: &Path,
+    routine_playout_format: Option<u16>,
     mut observe_frame: impl FnMut(DecodedFrame) -> Result<()>,
 ) -> Result<RecoverySummary> {
     let packet_index = build_packet_index(packets_path)?;
@@ -295,6 +309,13 @@ fn replay_paths(
         )
     })?;
 
+    if let Some(expected) = routine_playout_format {
+        if playout_format != expected {
+            bail!(
+                "playout journal format {playout_format} does not match session authority {expected}"
+            );
+        }
+    }
     let mut decoders = HashMap::<u32, RecoveryDecoder>::new();
     let mut summary = RecoverySummary {
         packet_records: packet_index.records,
@@ -328,7 +349,8 @@ fn replay_paths(
         }
 
         let decoder = decoder_for_ssrc(&mut decoders, record.ssrc, RecoveryDecoder::new)?;
-        let (samples, elapsed_nanos) = match record.decision {
+        let is_loss = matches!(&record.decision, PlayoutDecision::Loss);
+        let (mut samples, elapsed_nanos) = match record.decision {
             PlayoutDecision::Loss => {
                 // Decode loss through the same stateful Opus decoder so packet
                 // loss concealment matches the original live playout.
@@ -369,6 +391,15 @@ fn replay_paths(
 
         summary.decoded_frames += 1;
         summary.decoded_samples += samples.len() as u64;
+        if routine_playout_format.is_some() {
+            // Decode the full original duration first to preserve codec state.
+            // Only the routine PCM contribution is bounded.
+            samples.truncate(playout::routine_sample_count(
+                playout_format,
+                is_loss,
+                samples.len(),
+            ));
+        }
         observe_frame(DecodedFrame {
             elapsed_nanos,
             tick: record.tick,
