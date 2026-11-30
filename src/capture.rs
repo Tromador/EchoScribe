@@ -32,7 +32,7 @@ use crate::{
     journal::{self, PacketRecord},
     live_flac::{LiveFlacStage, LiveTrackSummary, StageReport as LiveFlacReport, TrackAbandonment},
     participants::ParticipantContext,
-    playout::{self, OpusPayloadBounds, PlayoutDecision, PlayoutRecord},
+    playout::{self, OpusPayloadBounds, PlayoutDecision, PlayoutRecord, RoutingStamp},
     session::{self, NewSession, SessionEvent, WorkflowState},
     track_manifest::{TrackDescription, TrackManifest, TrackState},
 };
@@ -129,9 +129,15 @@ enum CaptureRecord {
     // the Songbird boundary. Derived FLAC work is separated after consumption.
     Packet(PacketRecord),
     Event(SessionEvent),
-    Playout(PlayoutRecord),
-    Audio(DecodedFrame, bool),
-    RoutingTick { tick: u64, elapsed_nanos: u64 },
+    Playout {
+        record: PlayoutRecord,
+        elapsed_nanos: u64,
+        samples: Option<Vec<i16>>,
+    },
+    RoutingTick {
+        tick: u64,
+        elapsed_nanos: u64,
+    },
 }
 
 struct SessionDirectoryGuard {
@@ -361,28 +367,18 @@ impl CaptureSender {
         });
     }
 
-    /// Submit decoded mono PCM still keyed by its transport SSRC.
-    pub(crate) fn try_send_audio(&self, tick: u64, ssrc: u32, samples: Vec<i16>, is_loss: bool) {
-        let elapsed_nanos =
-            u64::try_from(self.session_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.try_send_record(CaptureRecord::Audio(
-            DecodedFrame {
-                elapsed_nanos,
-                tick,
-                ssrc,
-                samples,
-            },
-            is_loss,
-        ));
-    }
-
+    /// Submit a playout decision and its optional decoded mono PCM atomically.
+    /// Both must see the same identity state in the capture consumer.
     pub(crate) fn try_send_playout(
         &self,
         tick: u64,
         ssrc: u32,
         packet: Option<(u16, u32, Option<OpusPayloadBounds>)>,
-        decoded_samples: u32,
+        samples: Option<Vec<i16>>,
     ) {
+        let elapsed_nanos =
+            u64::try_from(self.session_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let decoded_samples = samples.as_ref().map_or(0, |pcm| pcm.len() as u32);
         let decision = match packet {
             Some((sequence, timestamp, opus_payload)) => PlayoutDecision::Packet {
                 sequence,
@@ -391,20 +387,31 @@ impl CaptureSender {
             },
             None => PlayoutDecision::Loss,
         };
-        self.try_send_record(CaptureRecord::Playout(PlayoutRecord {
-            tick,
-            ssrc,
-            decision,
-            decoded_samples,
-        }));
+        self.try_send_record(CaptureRecord::Playout {
+            record: PlayoutRecord {
+                tick,
+                ssrc,
+                decision,
+                decoded_samples,
+                routing: None,
+            },
+            elapsed_nanos,
+            samples,
+        });
     }
 
     fn try_send_record(&self, record: CaptureRecord) {
-        // Classify before moving the record so pressure telemetry can distinguish
-        // authoritative event/playout loss from derived decoded-audio loss.
+        // A rejected playout record loses authoritative evidence and, when
+        // present, decoded PCM. Count both categories, but only one queue drop.
         let is_event = matches!(&record, CaptureRecord::Event(_));
-        let is_playout = matches!(&record, CaptureRecord::Playout(_));
-        let is_audio = matches!(&record, CaptureRecord::Audio(..));
+        let is_playout = matches!(&record, CaptureRecord::Playout { .. });
+        let is_audio = matches!(
+            &record,
+            CaptureRecord::Playout {
+                samples: Some(_),
+                ..
+            }
+        );
         let depth_after_send = self.sender.max_capacity() - self.sender.capacity() + 1;
 
         match self.sender.try_send(record) {
@@ -830,11 +837,28 @@ fn write_and_observe(
             };
             apply_routing_actions(event_writer, live_flac, failure_sender, summary, actions)?;
         }
-        CaptureRecord::Playout(record) => {
+        CaptureRecord::Playout {
+            mut record,
+            elapsed_nanos,
+            samples,
+        } => {
+            record.routing = Some(RoutingStamp {
+                elapsed_nanos,
+                event_position: summary.event_records + summary.generated_event_records,
+            });
             playout::write_record(playout_writer, &record)?;
             summary.playout_records += 1;
-        }
-        CaptureRecord::Audio(mut frame, is_loss) => {
+
+            let Some(samples) = samples else {
+                return Ok(());
+            };
+            let is_loss = matches!(record.decision, PlayoutDecision::Loss);
+            let mut frame = DecodedFrame {
+                elapsed_nanos,
+                tick: record.tick,
+                ssrc: record.ssrc,
+                samples,
+            };
             summary.audio_samples += frame.samples.len() as u64;
             if let Err(error) = diagnostic_writer.write_frame(&frame) {
                 summary.diagnostic_failures += 1;
@@ -1551,6 +1575,36 @@ mod tests {
     }
 
     #[test]
+    fn playout_and_pcm_share_one_queue_slot_and_drop_together() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let metrics = Arc::new(ProducerMetrics::default());
+        let sender = CaptureSender {
+            sender,
+            metrics: Arc::clone(&metrics),
+            session_start: Instant::now(),
+        };
+
+        sender.try_send_playout(10, 123, None, Some(vec![1; 960]));
+        sender.try_send_playout(11, 123, None, Some(vec![2; 960]));
+        sender.try_send_playout(12, 123, None, None);
+
+        assert_eq!(metrics.accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.full_drops.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.playout_drops.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.audio_drops.load(Ordering::Relaxed), 1);
+        let CaptureRecord::Playout {
+            record, samples, ..
+        } = receiver.try_recv().unwrap()
+        else {
+            panic!("expected combined playout and PCM record");
+        };
+        assert_eq!(record.tick, 10);
+        assert_eq!(record.decoded_samples, 960);
+        assert_eq!(samples.unwrap(), vec![1; 960]);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn closed_queue_is_counted_without_panicking() {
         let (sender, receiver) = mpsc::channel(1);
         let metrics = Arc::new(ProducerMetrics::default());
@@ -1647,13 +1701,7 @@ role = "chair"
             10,
             123,
             Some((42, 42 * 960, Some(OpusPayloadBounds { start: 12, end: 16 }))),
-            960,
-        );
-        sender.try_send_audio(
-            10,
-            123,
-            vec![321; crate::diagnostics::SAMPLES_PER_TICK as usize],
-            false,
+            Some(vec![321; crate::diagnostics::SAMPLES_PER_TICK as usize]),
         );
         sender.try_send_user_disconnected(789);
         let outcome = drain.stop().await.unwrap();
@@ -1814,6 +1862,101 @@ role = "chair"
     }
 
     #[tokio::test]
+    async fn replay_attribution_matches_live_pending_and_reassigned_audio() {
+        use crate::{recover, routine_recovery::MappingTimeline};
+
+        let output_directory = env::temp_dir().join(format!(
+            "echoscribe-ordered-attribution-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let participants = ParticipantContext::empty_for_test();
+        let (sender, drain) =
+            start(&output_directory, "123", "456", 1, &participants, false).unwrap();
+        let session_path = drain.session_directory().to_path_buf();
+
+        // RTP arrives before the mappings; Songbird releases it after the
+        // reassignment. Replay must not use the arrival time as ownership.
+        sender.try_send(CapturedPacket {
+            ssrc: 123,
+            sequence: 1,
+            timestamp: 960,
+            payload_start: 12,
+            payload_end: 15,
+            packet: vec![
+                0x80, 0x78, 0, 1, 0, 0, 3, 192, 0, 0, 0, 123, 0xf8, 0xff, 0xfe,
+            ],
+        });
+        sender.try_send_playout(0, 123, None, Some(vec![10; 960]));
+        sender.try_send_speaker_mapping(123, Some("11".into()), 1);
+        sender.try_send_playout(1, 123, None, Some(vec![20; 960]));
+        sender.try_send_speaker_mapping(123, Some("22".into()), 1);
+        sender.try_send_playout(
+            2,
+            123,
+            Some((1, 960, Some(OpusPayloadBounds { start: 12, end: 15 }))),
+            Some(vec![30; 960]),
+        );
+        assert_eq!(
+            drain.stop().await.unwrap(),
+            RecordingOutcome::ReadyForTranscription
+        );
+
+        let session = session::SessionStore::load(&session_path).unwrap();
+        let files = &session.record().files;
+        let timeline = MappingTimeline::read_for_session(
+            &session_path.join(&files.events.path),
+            files.playout.format,
+        )
+        .unwrap();
+        let mut activities = Vec::new();
+        recover::replay_activity_session_files(&session_path, files, |activity| {
+            let stamp = activity.routing.expect("current playout routing stamp");
+            assert_eq!(activity.elapsed_nanos, stamp.elapsed_nanos);
+            activities.push((
+                activity.tick,
+                stamp.event_position,
+                timeline.resolve(activity.ssrc, activity.elapsed_nanos, activity.routing)?,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            activities,
+            [(0, 0, Some(11)), (1, 1, Some(11)), (2, 2, Some(22))]
+        );
+
+        let mut replayed = Vec::new();
+        recover::replay_session_files(&session_path, files, |frame, routing| {
+            replayed.push((
+                frame.tick,
+                routing.unwrap().event_position,
+                timeline.resolve(frame.ssrc, frame.elapsed_nanos, routing)?,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(replayed, activities);
+
+        for (user, expected) in [(11, [10, 20].as_slice()), (22, [0, 0, 30].as_slice())] {
+            let mut reader = flac_codec::decode::FlacSampleReader::open(
+                session_path.join(format!("tracks/user-{user}.flac")),
+            )
+            .unwrap();
+            let mut pcm = Vec::new();
+            reader.read_to_end(&mut pcm).unwrap();
+            assert_eq!(pcm.len(), expected.len() * 960);
+            for (chunk, value) in pcm.chunks_exact(960).zip(expected) {
+                assert!(chunk.iter().all(|sample| *sample == *value));
+            }
+        }
+        fs::remove_dir_all(output_directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn oversized_loss_preserves_journal_and_diagnostic_evidence_without_track_drift() {
         let output_directory = env::temp_dir().join(format!(
             "echoscribe-loss-alignment-test-{}-{}",
@@ -1828,10 +1971,8 @@ role = "chair"
             start(&output_directory, "123", "456", 1, &participants, true).unwrap();
         let session_path = drain.session_directory().to_path_buf();
         sender.try_send_speaker_mapping(123, Some("789".into()), 1);
-        sender.try_send_playout(0, 123, None, 1920);
-        sender.try_send_audio(0, 123, vec![10; 1920], true);
-        sender.try_send_playout(1, 123, None, 960);
-        sender.try_send_audio(1, 123, vec![20; 960], true);
+        sender.try_send_playout(0, 123, None, Some(vec![10; 1920]));
+        sender.try_send_playout(1, 123, None, Some(vec![20; 960]));
         assert_eq!(
             drain.stop().await.unwrap(),
             RecordingOutcome::ReadyForTranscription
@@ -1875,11 +2016,11 @@ role = "chair"
             start(&output_directory, "123", "456", 1, &participants, false).unwrap();
         let session_path = drain.session_directory().to_path_buf();
 
-        sender.try_send_audio(
+        sender.try_send_playout(
             10,
             999,
-            vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize],
-            false,
+            None,
+            Some(vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize]),
         );
         sender.try_advance_routing_tick(260);
         let outcome = drain.stop().await.unwrap();
@@ -1929,18 +2070,18 @@ role = "chair"
         fs::create_dir(&part_path).unwrap();
 
         sender.try_send_speaker_mapping(123, Some("789".into()), 1);
-        sender.try_send_audio(
+        sender.try_send_playout(
             10,
             123,
-            vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize],
-            false,
+            None,
+            Some(vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize]),
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
-        sender.try_send_audio(
+        sender.try_send_playout(
             11,
             123,
-            vec![2; crate::diagnostics::SAMPLES_PER_TICK as usize],
-            false,
+            None,
+            Some(vec![2; crate::diagnostics::SAMPLES_PER_TICK as usize]),
         );
         let outcome = drain.stop().await.unwrap();
         assert_eq!(
@@ -2219,11 +2360,11 @@ role = "chair"
             start(&output_directory, "123", "456", 1, &participants, false).unwrap();
         let session_path = drain.session_directory().to_path_buf();
         sender.try_send_speaker_mapping(123, Some("789".into()), 1);
-        sender.try_send_audio(
+        sender.try_send_playout(
             10,
             123,
-            vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize],
-            false,
+            None,
+            Some(vec![1; crate::diagnostics::SAMPLES_PER_TICK as usize]),
         );
         drain.metrics.full_drops.fetch_add(1, Ordering::Relaxed);
         drain.metrics.audio_drops.fetch_add(1, Ordering::Relaxed);

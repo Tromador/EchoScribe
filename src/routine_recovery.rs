@@ -177,7 +177,10 @@ fn recover_selected(
     manifest: &mut TrackManifest,
     targets: &[u64],
 ) -> Result<Vec<u64>> {
-    let timeline = MappingTimeline::read(&session_directory.join(&files.events.path))?;
+    let timeline = MappingTimeline::read_for_session(
+        &session_directory.join(&files.events.path),
+        files.playout.format,
+    )?;
     let target_set = targets.iter().copied().collect::<HashSet<_>>();
     let mut tail_recovered_users = timeline
         .post_disconnect_tail_recovery_users()
@@ -193,8 +196,8 @@ fn recover_selected(
         playout::uses_absolute_alignment(files.playout.format),
     );
 
-    let summary = recover::replay_session_files(session_directory, files, |frame| {
-        let Some(user_id) = timeline.user_at(frame.ssrc, frame.elapsed_nanos) else {
+    let summary = recover::replay_session_files(session_directory, files, |frame, routing| {
+        let Some(user_id) = timeline.resolve(frame.ssrc, frame.elapsed_nanos, routing)? else {
             return Ok(());
         };
         output.write_frame(user_id, frame)
@@ -329,18 +332,34 @@ struct RetiredMappingInterval {
     expires_at_nanos: u64,
 }
 
+#[derive(Clone, Copy)]
+struct OrderedMapping {
+    event_position: u64,
+    user_id: u64,
+    retired_until: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct MappingTimeline {
     intervals: HashMap<u32, Vec<MappingInterval>>,
+    ordered: HashMap<u32, Vec<OrderedMapping>>,
+    event_count: u64,
+    ordered_routing: bool,
     unresolved_ssrcs: HashSet<u32>,
     post_disconnect_tail_recovery_users: HashSet<u64>,
 }
 
 impl MappingTimeline {
-    pub(crate) fn read(path: &Path) -> Result<Self> {
+    #[cfg(test)]
+    fn read(path: &Path) -> Result<Self> {
+        Self::read_for_session(path, playout::PREVIOUS_FORMAT_VERSION)
+    }
+
+    pub(crate) fn read_for_session(path: &Path, playout_format: u16) -> Result<Self> {
         let bytes = fs::read(path)
             .with_context(|| format!("failed to read event journal {}", path.display()))?;
         let mut builder = MappingBuilder::default();
+        builder.timeline.ordered_routing = playout::uses_absolute_alignment(playout_format);
 
         for (line_index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
             if !line.ends_with(b"\n") {
@@ -359,12 +378,51 @@ impl MappingTimeline {
                         )
                     })?;
             builder.observe(event, line_index + 1, path)?;
+            builder.timeline.event_count = (line_index + 1) as u64;
         }
 
         Ok(builder.finish())
     }
 
-    pub(crate) fn user_at(&self, ssrc: u32, elapsed_nanos: u64) -> Option<u64> {
+    pub(crate) fn resolve(
+        &self,
+        ssrc: u32,
+        elapsed_nanos: u64,
+        routing: Option<playout::RoutingStamp>,
+    ) -> Result<Option<u64>> {
+        if !self.ordered_routing {
+            return Ok(self.user_at(ssrc, elapsed_nanos));
+        }
+        let stamp = routing.ok_or_else(|| anyhow!("missing format-3 routing stamp"))?;
+        if stamp.event_position > self.event_count {
+            bail!(
+                "playout references event position {} beyond journal length {}",
+                stamp.event_position,
+                self.event_count
+            );
+        }
+        let Some(mappings) = self.ordered.get(&ssrc) else {
+            return Ok(None);
+        };
+        // The last transition in the prefix is the state seen by live routing.
+        // If there was no owner, only subsequent positive mapping evidence can
+        // identify pending audio; never extend an expired retired mapping.
+        let split = mappings.partition_point(|m| m.event_position <= stamp.event_position);
+        if let Some(mapping) = split.checked_sub(1).map(|i| &mappings[i]) {
+            if mapping
+                .retired_until
+                .is_none_or(|until| stamp.elapsed_nanos < until)
+            {
+                return Ok(Some(mapping.user_id));
+            }
+        }
+        Ok(mappings[split..]
+            .iter()
+            .find(|m| m.retired_until.is_none())
+            .map(|m| m.user_id))
+    }
+
+    fn user_at(&self, ssrc: u32, elapsed_nanos: u64) -> Option<u64> {
         self.intervals.get(&ssrc).and_then(|intervals| {
             intervals
                 .iter()
@@ -411,6 +469,17 @@ impl MappingBuilder {
                     return Ok(());
                 };
                 let user_id = parse_user_id(&user_id)?;
+                if self.timeline.ordered_routing {
+                    self.timeline
+                        .ordered
+                        .entry(ssrc)
+                        .or_default()
+                        .push(OrderedMapping {
+                            event_position: line as u64,
+                            user_id,
+                            retired_until: None,
+                        });
+                }
                 self.timeline.unresolved_ssrcs.remove(&ssrc);
                 if self
                     .current
@@ -456,13 +525,25 @@ impl MappingBuilder {
                         .current
                         .remove(&ssrc)
                         .expect("mapped SSRC was collected above");
+                    let expires_at_nanos =
+                        elapsed_nanos.saturating_add(POST_DISCONNECT_GRACE_NANOS);
+                    if self.timeline.ordered_routing {
+                        self.timeline
+                            .ordered
+                            .entry(ssrc)
+                            .or_default()
+                            .push(OrderedMapping {
+                                event_position: line as u64,
+                                user_id,
+                                retired_until: Some(expires_at_nanos),
+                            });
+                    }
                     self.retired.insert(
                         ssrc,
                         RetiredMappingInterval {
                             interval,
                             disconnected_at_nanos: elapsed_nanos,
-                            expires_at_nanos: elapsed_nanos
-                                .saturating_add(POST_DISCONNECT_GRACE_NANOS),
+                            expires_at_nanos,
                         },
                     );
                 }
@@ -479,9 +560,12 @@ impl MappingBuilder {
                 ..
             } => {
                 require_event_format(format, line, path)?;
-                if let Some(user_id) =
+                let legacy_tail_user = if self.timeline.ordered_routing {
+                    None
+                } else {
                     self.legacy_disconnect_tail_user(ssrc, elapsed_nanos, first_tick, last_tick)
-                {
+                };
+                if let Some(user_id) = legacy_tail_user {
                     self.timeline
                         .post_disconnect_tail_recovery_users
                         .insert(user_id);
@@ -855,6 +939,10 @@ mod tests {
                     ssrc: 100,
                     decision: PlayoutDecision::Loss,
                     decoded_samples: 1920,
+                    routing: Some(playout::RoutingStamp {
+                        elapsed_nanos: tick * 20_000_000,
+                        event_position: 1,
+                    }),
                 },
             )
             .unwrap();
@@ -889,6 +977,10 @@ mod tests {
                     ssrc,
                     decision: PlayoutDecision::Loss,
                     decoded_samples: SAMPLES_PER_TICK as u32,
+                    routing: Some(playout::RoutingStamp {
+                        elapsed_nanos: (10 + index as u64 * 2) * 20_000_000,
+                        event_position: index as u64 + 1,
+                    }),
                 },
             )
             .unwrap();
@@ -1179,6 +1271,61 @@ mod tests {
     }
 
     #[test]
+    fn ordered_mapping_uses_event_prefix_and_actual_grace_deadline() {
+        let directory = test_directory("ordered-routing");
+        let path = directory.join(EVENT_JOURNAL_FILE_NAME);
+        let mut events = Vec::new();
+        for event in [
+            SessionEvent::speaker_mapping(100_000_000, 500, Some("11".to_owned()), 1),
+            SessionEvent::user_disconnected(200_000_000, "11".to_owned()),
+            SessionEvent::speaker_mapping(350_000_000, 500, Some("22".to_owned()), 1),
+            SessionEvent::speaker_mapping(350_000_000, 500, Some("33".to_owned()), 1),
+            SessionEvent::speaker_mapping(400_000_000, 600, Some("44".to_owned()), 1),
+            SessionEvent::user_disconnected(500_000_000, "44".to_owned()),
+        ] {
+            write_event(&mut events, &event).unwrap();
+        }
+        fs::write(&path, events).unwrap();
+        let timeline = MappingTimeline::read_for_session(&path, playout::FORMAT_VERSION).unwrap();
+        let owner = |ssrc, elapsed_nanos, event_position| {
+            timeline
+                .resolve(
+                    ssrc,
+                    0,
+                    Some(playout::RoutingStamp {
+                        elapsed_nanos,
+                        event_position,
+                    }),
+                )
+                .unwrap()
+        };
+
+        assert_eq!(owner(500, 90_000_000, 0), Some(11));
+        assert_eq!(owner(500, 350_000_000, 1), Some(11));
+        assert_eq!(owner(500, 299_999_999, 2), Some(11));
+        assert_eq!(owner(500, 300_000_000, 2), Some(22));
+        assert_eq!(owner(500, 350_000_000, 3), Some(22));
+        assert_eq!(owner(500, 350_000_000, 4), Some(33));
+        assert_eq!(owner(600, 599_999_999, 6), Some(44));
+        assert_eq!(owner(600, 600_000_000, 6), None);
+        assert_eq!(owner(700, 350_000_000, 4), None);
+        assert!(timeline.resolve(500, 0, None).is_err());
+        assert!(
+            timeline
+                .resolve(
+                    500,
+                    0,
+                    Some(playout::RoutingStamp {
+                        elapsed_nanos: 0,
+                        event_position: 7,
+                    })
+                )
+                .is_err()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn mapping_timeline_new_mapping_closes_retired_owner_immediately() {
         let directory = test_directory("disconnect-remapping");
         let path = directory.join(EVENT_JOURNAL_FILE_NAME);
@@ -1209,16 +1356,24 @@ mod tests {
     }
 
     fn write_disconnect_tail_journals(directory: &Path) {
+        // Historical tail handling must exercise a genuine format-2 journal.
+        let session_path = directory.join("session.json");
+        let mut session: serde_json::Value =
+            serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+        session["files"]["playout"]["format"] = playout::PREVIOUS_FORMAT_VERSION.into();
+        fs::write(&session_path, serde_json::to_vec_pretty(&session).unwrap()).unwrap();
         let mut playout_bytes = Vec::new();
         playout::write_file_header(&mut playout_bytes).unwrap();
+        playout_bytes[8..10].copy_from_slice(&playout::PREVIOUS_FORMAT_VERSION.to_le_bytes());
         for tick in [10, 11] {
-            playout::write_record(
+            playout::write_format_two_record(
                 &mut playout_bytes,
                 &PlayoutRecord {
                     tick,
                     ssrc: 100,
                     decision: PlayoutDecision::Loss,
                     decoded_samples: SAMPLES_PER_TICK as u32,
+                    routing: None,
                 },
             )
             .unwrap();
@@ -1290,6 +1445,10 @@ mod tests {
                     ssrc: *ssrc,
                     decision: PlayoutDecision::Loss,
                     decoded_samples: SAMPLES_PER_TICK as u32,
+                    routing: Some(playout::RoutingStamp {
+                        elapsed_nanos: (10 + index as u64) * 20_000_000,
+                        event_position: index as u64 + 1,
+                    }),
                 },
             )
             .unwrap();

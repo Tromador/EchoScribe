@@ -356,6 +356,11 @@ result authority.
 - voice ticks, which supply decoded PCM, playout decisions, losses, and a
   global clock for pending identity expiry.
 
+Each playout decision and its optional decoded PCM occupy a single ingress
+record. The capture consumer writes the decision before routing PCM, with
+no intervening identity event. A rejected combined record counts as one
+queue drop and increments both applicable playout and audio loss counters.
+
 Callback telemetry is observational. Authoritative persistence happens in the
 capture consumer.
 
@@ -424,9 +429,12 @@ Routine tracks are aligned mono 48 kHz FLAC sourced from 16-bit PCM and are
 written incrementally during recording. Normal creation does not require a
 whole-session post-recording export.
 
-Playout journal format 3 retains the format-2 binary record layout and raw
-decoded sample counts, but specifies absolute routine-track alignment. At tick
-`t` a frame starts at sample `t * 960`. Loss concealment contributes at most
+Playout journal format 3 extends the 31-byte format-2 record body to 47 bytes
+by appending two little-endian u64 fields: elapsed nanoseconds at the original
+playout callback and the number of event-journal records preceding the
+decision in consumer order (including generated events). The raw decoded
+sample count is retained. At tick `t` a routine frame starts at absolute
+sample `t * 960`. Loss concealment contributes at most
 960 samples to routine PCM, regardless of the larger buffer returned by the
 voice library. Genuine decoded packets retain their complete sample counts.
 An overlap with previously written audio is a track continuity fault, not a
@@ -490,14 +498,23 @@ format-3 PCM contribution, preserving decoder state for subsequent packets.
 Work-item activity uses the same bounded duration and alignment calculation as
 routine track generation.
 
-Routine recovery adds the timestamped mapping timeline from `events.ndjson` and
-merges every selected user's SSRCs into one aligned FLAC. It records started and
-completed checkpoints per user, publishes recovered files through the normal
-`.part` lifecycle, updates `tracks.json`, and deliberately remains in
-`awaiting_operator`.
+Routine recovery, continuation and work-item construction share the mapping
+resolver. For format-3 playout, the recorded event position selects the
+identity state in effect at capture consumption; the original callback time
+determines whether the retired SSRC's 100 ms grace period has expired. A
+frame without an owner may be attributed to the next positive mapping for
+that SSRC, matching late identity resolution. It cannot inherit an expired
+retired owner. Missing routing stamps or event positions beyond the retained
+journal are invalid. RTP arrival time is not used for format-3 attribution.
 
-Replay derives the same 100 ms retired-SSRC interval from durable positive
-mapping and disconnect evidence. For journals produced before this rule,
+Routine recovery merges every selected user's SSRCs into one aligned FLAC.
+It records started and completed checkpoints per user, publishes recovered
+files through the normal `.part` lifecycle, updates `tracks.json`, and
+deliberately remains in `awaiting_operator`.
+
+Formats 1 and 2 retain the timestamp-based replay approximation and the
+historical disconnect-tail compatibility rules. For journals produced before
+the 100 ms retired-SSRC rule,
 abandonment evidence is treated as a retired transport tail only when its tick
 span and event timestamp place the first discarded frame inside that interval.
 Every decoded replay frame must still fall within an attributable interval;

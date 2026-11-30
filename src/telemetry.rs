@@ -292,32 +292,21 @@ impl EventHandler for TelemetryHandler {
                             opus_payload,
                         )
                     });
-                    let decoded_samples = voice
-                        .decoded_voice
-                        .as_ref()
-                        .map_or(0, |samples| samples.len() as u32);
-                    self.telemetry.capture.try_send_playout(
-                        tick_index,
-                        *ssrc,
-                        packet,
-                        decoded_samples,
-                    );
-
                     if packet.is_some() {
                         playout_packets += 1;
                     } else {
                         playout_losses += 1;
                     }
 
-                    if let Some(samples) = &voice.decoded_voice {
+                    if voice.decoded_voice.is_some() {
                         decoded_frames += 1;
-                        self.telemetry.capture.try_send_audio(
-                            tick_index,
-                            *ssrc,
-                            samples.clone(),
-                            packet.is_none(),
-                        );
                     }
+                    self.telemetry.capture.try_send_playout(
+                        tick_index,
+                        *ssrc,
+                        packet,
+                        voice.decoded_voice.clone(),
+                    );
                 }
                 self.telemetry.capture.try_advance_routing_tick(tick_index);
 

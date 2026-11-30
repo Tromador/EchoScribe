@@ -93,8 +93,10 @@ pub(crate) fn run_with_lease(
     let recovery = RecoveryEvidence::from_session(&session)?;
     recovery.validate_complete_attempts()?;
 
-    let timeline =
-        MappingTimeline::read(&session_directory.join(&session.record().files.events.path))?;
+    let timeline = MappingTimeline::read_for_session(
+        &session_directory.join(&session.record().files.events.path),
+        session.record().files.playout.format,
+    )?;
     if !timeline.unresolved_ssrcs().is_empty() {
         let mut unresolved = timeline
             .unresolved_ssrcs()
@@ -130,9 +132,11 @@ pub(crate) fn run_with_lease(
 
     let mut replay_users = HashSet::new();
     let mut unattributed_ssrcs = HashSet::new();
-    let replay =
-        recover::replay_session_files(&session_directory, &session.record().files, |frame| {
-            match timeline.user_at(frame.ssrc, frame.elapsed_nanos) {
+    let replay = recover::replay_session_files(
+        &session_directory,
+        &session.record().files,
+        |frame, routing| {
+            match timeline.resolve(frame.ssrc, frame.elapsed_nanos, routing)? {
                 Some(user_id) => {
                     replay_users.insert(user_id);
                 }
@@ -141,8 +145,9 @@ pub(crate) fn run_with_lease(
                 }
             }
             Ok(())
-        })
-        .context("authoritative packet/playout journal validation failed")?;
+        },
+    )
+    .context("authoritative packet/playout journal validation failed")?;
     if replay.truncated_packet_tail || replay.truncated_playout_tail {
         bail!("cannot continue with a truncated authoritative journal tail");
     }
@@ -539,6 +544,10 @@ mod tests {
                     ssrc,
                     decision: PlayoutDecision::Loss,
                     decoded_samples: SAMPLES_PER_TICK as u32,
+                    routing: Some(playout::RoutingStamp {
+                        elapsed_nanos: (10 + index as u64) * 20_000_000,
+                        event_position: index as u64 + 1,
+                    }),
                 },
             )
             .unwrap();
@@ -583,6 +592,10 @@ mod tests {
                 ssrc: 999,
                 decision: PlayoutDecision::Loss,
                 decoded_samples: SAMPLES_PER_TICK as u32,
+                routing: Some(playout::RoutingStamp {
+                    elapsed_nanos: 200_000_000,
+                    event_position: 1,
+                }),
             },
         )
         .unwrap();
@@ -639,16 +652,24 @@ mod tests {
     }
 
     fn write_disconnect_tail_journals(directory: &Path) {
+        // Historical tail handling must exercise a genuine format-2 journal.
+        let session_path = directory.join("session.json");
+        let mut session: serde_json::Value =
+            serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+        session["files"]["playout"]["format"] = playout::PREVIOUS_FORMAT_VERSION.into();
+        fs::write(&session_path, serde_json::to_vec_pretty(&session).unwrap()).unwrap();
         let mut playout_bytes = Vec::new();
         playout::write_file_header(&mut playout_bytes).unwrap();
+        playout_bytes[8..10].copy_from_slice(&playout::PREVIOUS_FORMAT_VERSION.to_le_bytes());
         for tick in [10, 11] {
-            playout::write_record(
+            playout::write_format_two_record(
                 &mut playout_bytes,
                 &PlayoutRecord {
                     tick,
                     ssrc: 100,
                     decision: PlayoutDecision::Loss,
                     decoded_samples: SAMPLES_PER_TICK as u32,
+                    routing: None,
                 },
             )
             .unwrap();
@@ -727,6 +748,10 @@ mod tests {
                 ssrc: 100,
                 decision: PlayoutDecision::Loss,
                 decoded_samples: SAMPLES_PER_TICK as u32,
+                routing: Some(playout::RoutingStamp {
+                    elapsed_nanos: 200_000_000,
+                    event_position: 1,
+                }),
             },
         )
         .unwrap();

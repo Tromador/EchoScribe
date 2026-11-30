@@ -27,7 +27,9 @@ use crate::{
     },
     flac_tracks::FlacTrackWriter,
     journal::{self, PacketRecord, ReadRecord as ReadPacketRecord},
-    playout::{self, OpusPayloadBounds, PlayoutDecision, ReadRecord as ReadPlayoutRecord},
+    playout::{
+        self, OpusPayloadBounds, PlayoutDecision, ReadRecord as ReadPlayoutRecord, RoutingStamp,
+    },
     session::{EVENT_FORMAT_VERSION, LEGACY_EVENT_FORMAT_VERSION, SessionEvent, SessionFiles},
 };
 
@@ -85,6 +87,7 @@ pub(crate) struct ReplayActivity {
     pub(crate) tick: u64,
     pub(crate) ssrc: u32,
     pub(crate) decoded_samples: u32,
+    pub(crate) routing: Option<RoutingStamp>,
 }
 
 pub(crate) fn recover_wav(session_directory: &Path) -> Result<()> {
@@ -157,20 +160,20 @@ fn decode_session(session_directory: &Path, output_kind: OutputKind) -> Result<(
 /// selection, loss concealment, and sample-count checks cannot drift apart.
 pub(crate) fn replay_session(
     session_directory: &Path,
-    observe_frame: impl FnMut(DecodedFrame) -> Result<()>,
+    mut observe_frame: impl FnMut(DecodedFrame) -> Result<()>,
 ) -> Result<RecoverySummary> {
     replay_paths(
         &session_directory.join(PACKET_JOURNAL_FILE_NAME),
         &session_directory.join(PLAYOUT_JOURNAL_FILE_NAME),
         None,
-        observe_frame,
+        |frame, _| observe_frame(frame),
     )
 }
 
 pub(crate) fn replay_session_files(
     session_directory: &Path,
     files: &SessionFiles,
-    observe_frame: impl FnMut(DecodedFrame) -> Result<()>,
+    observe_frame: impl FnMut(DecodedFrame, Option<RoutingStamp>) -> Result<()>,
 ) -> Result<RecoverySummary> {
     replay_paths(
         &session_directory.join(&files.packets.path),
@@ -231,6 +234,8 @@ pub(crate) fn replay_activity_session_files(
                     break;
                 }
             };
+        clock.validate_routing_order(record.routing)?;
+        clock.validate_routing_order(record.routing)?;
         summary.decisions += 1;
 
         if record.decoded_samples == 0 {
@@ -279,10 +284,13 @@ pub(crate) fn replay_activity_session_files(
             .checked_add(u64::from(record.decoded_samples))
             .ok_or_else(|| anyhow!("decoded sample count overflow"))?;
         observe_activity(ReplayActivity {
-            elapsed_nanos,
+            elapsed_nanos: record
+                .routing
+                .map_or(elapsed_nanos, |stamp| stamp.elapsed_nanos),
             tick: record.tick,
             ssrc: record.ssrc,
             decoded_samples: routine_samples as u32,
+            routing: record.routing,
         })?;
     }
 
@@ -293,7 +301,7 @@ fn replay_paths(
     packets_path: &Path,
     playout_path: &Path,
     routine_playout_format: Option<u16>,
-    mut observe_frame: impl FnMut(DecodedFrame) -> Result<()>,
+    mut observe_frame: impl FnMut(DecodedFrame, Option<RoutingStamp>) -> Result<()>,
 ) -> Result<RecoverySummary> {
     let packet_index = build_packet_index(packets_path)?;
     let packet_file = File::open(packets_path)
@@ -400,12 +408,17 @@ fn replay_paths(
                 samples.len(),
             ));
         }
-        observe_frame(DecodedFrame {
-            elapsed_nanos,
-            tick: record.tick,
-            ssrc: record.ssrc,
-            samples,
-        })?;
+        observe_frame(
+            DecodedFrame {
+                elapsed_nanos: record
+                    .routing
+                    .map_or(elapsed_nanos, |stamp| stamp.elapsed_nanos),
+                tick: record.tick,
+                ssrc: record.ssrc,
+                samples,
+            },
+            record.routing,
+        )?;
     }
 
     Ok(summary)
@@ -414,9 +427,23 @@ fn replay_paths(
 #[derive(Default)]
 struct ReplayClock {
     anchor: Option<(u64, u64)>,
+    last_routing: Option<RoutingStamp>,
 }
 
 impl ReplayClock {
+    fn validate_routing_order(&mut self, routing: Option<RoutingStamp>) -> Result<()> {
+        if let Some(stamp) = routing {
+            if self.last_routing.is_some_and(|previous| {
+                stamp.event_position < previous.event_position
+                    || stamp.elapsed_nanos < previous.elapsed_nanos
+            }) {
+                bail!("playout routing order regressed");
+            }
+            self.last_routing = Some(stamp);
+        }
+        Ok(())
+    }
+
     fn observe(&mut self, tick: u64, elapsed_nanos: u64) {
         self.anchor = Some((tick, elapsed_nanos));
     }
@@ -840,6 +867,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recorded_routing_order_cannot_regress() {
+        let mut clock = ReplayClock::default();
+        let stamp = |elapsed_nanos, event_position| {
+            Some(RoutingStamp {
+                elapsed_nanos,
+                event_position,
+            })
+        };
+        clock.validate_routing_order(stamp(10, 3)).unwrap();
+        clock.validate_routing_order(stamp(10, 3)).unwrap();
+        assert!(clock.validate_routing_order(stamp(20, 2)).is_err());
+        assert!(clock.validate_routing_order(stamp(9, 4)).is_err());
+        clock.validate_routing_order(stamp(20, 4)).unwrap();
+    }
+
+    #[test]
     fn decode_capacity_follows_songbird_sizes() {
         assert_eq!(next_decode_capacity(1_920), 2_880);
         assert_eq!(next_decode_capacity(2_880), 3_840);
@@ -917,6 +960,10 @@ mod tests {
                 ssrc: 100,
                 decision: PlayoutDecision::Loss,
                 decoded_samples: 960,
+                routing: Some(RoutingStamp {
+                    elapsed_nanos: 200_000_000,
+                    event_position: 0,
+                }),
             },
         )
         .unwrap();

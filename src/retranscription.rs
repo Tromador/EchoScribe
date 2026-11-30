@@ -673,6 +673,10 @@ mod tests {
                     ssrc,
                     decision: PlayoutDecision::Loss,
                     decoded_samples: u32::try_from(SAMPLES_PER_TICK).unwrap(),
+                    routing: Some(playout::RoutingStamp {
+                        elapsed_nanos: tick * 20_000_000,
+                        event_position: 2,
+                    }),
                 },
             )
             .unwrap();

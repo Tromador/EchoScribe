@@ -13,6 +13,7 @@ pub(crate) const FORMAT_VERSION: u16 = 3;
 const FILE_HEADER_LENGTH: u16 = 12;
 const RECORD_BODY_LENGTH_V1: usize = 23;
 const RECORD_BODY_LENGTH_V2: usize = 31;
+const RECORD_BODY_LENGTH_V3: usize = 47;
 const DECISION_LOSS: u8 = 0;
 const DECISION_PACKET: u8 = 1;
 
@@ -23,6 +24,15 @@ pub(crate) struct PlayoutRecord {
     pub(crate) ssrc: u32,
     pub(crate) decision: PlayoutDecision,
     pub(crate) decoded_samples: u32,
+    pub(crate) routing: Option<RoutingStamp>,
+}
+
+/// Original playout callback time and number of preceding event-journal
+/// records, assigned at the capture consumer's ordering point.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct RoutingStamp {
+    pub(crate) elapsed_nanos: u64,
+    pub(crate) event_position: u64,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -50,8 +60,8 @@ pub(crate) enum ReadRecord {
     TruncatedTail,
 }
 
-/// Format 3 retains the format-2 record layout but identifies corrected
-/// routine PCM alignment and one-tick loss concealment.
+/// Format 3 identifies corrected routine PCM alignment and one-tick loss
+/// concealment, and records the original playout routing context.
 pub(crate) fn uses_absolute_alignment(format: u16) -> bool {
     format >= 3
 }
@@ -71,6 +81,25 @@ pub(crate) fn write_file_header(writer: &mut impl Write) -> io::Result<()> {
 }
 
 pub(crate) fn write_record(writer: &mut impl Write, record: &PlayoutRecord) -> io::Result<()> {
+    let routing = record
+        .routing
+        .ok_or_else(|| invalid_input("format 3 requires a routing stamp"))?;
+    write_record_body(writer, record, Some(routing))
+}
+
+#[cfg(test)]
+pub(crate) fn write_format_two_record(
+    writer: &mut impl Write,
+    record: &PlayoutRecord,
+) -> io::Result<()> {
+    write_record_body(writer, record, None)
+}
+
+fn write_record_body(
+    writer: &mut impl Write,
+    record: &PlayoutRecord,
+    routing: Option<RoutingStamp>,
+) -> io::Result<()> {
     let (decision, sequence, timestamp, payload_start, payload_end) = match record.decision {
         PlayoutDecision::Loss => (DECISION_LOSS, 0, 0, 0, 0),
         PlayoutDecision::Packet {
@@ -100,7 +129,12 @@ pub(crate) fn write_record(writer: &mut impl Write, record: &PlayoutRecord) -> i
         } => (DECISION_PACKET, sequence, timestamp, 0, 0),
     };
 
-    writer.write_all(&(RECORD_BODY_LENGTH_V2 as u32).to_le_bytes())?;
+    let body_length = if routing.is_some() {
+        RECORD_BODY_LENGTH_V3
+    } else {
+        RECORD_BODY_LENGTH_V2
+    };
+    writer.write_all(&(body_length as u32).to_le_bytes())?;
     writer.write_all(&record.tick.to_le_bytes())?;
     writer.write_all(&record.ssrc.to_le_bytes())?;
     writer.write_all(&[decision])?;
@@ -108,7 +142,12 @@ pub(crate) fn write_record(writer: &mut impl Write, record: &PlayoutRecord) -> i
     writer.write_all(&timestamp.to_le_bytes())?;
     writer.write_all(&record.decoded_samples.to_le_bytes())?;
     writer.write_all(&payload_start.to_le_bytes())?;
-    writer.write_all(&payload_end.to_le_bytes())
+    writer.write_all(&payload_end.to_le_bytes())?;
+    if let Some(routing) = routing {
+        writer.write_all(&routing.elapsed_nanos.to_le_bytes())?;
+        writer.write_all(&routing.event_position.to_le_bytes())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn read_file_header(reader: &mut impl Read) -> io::Result<u16> {
@@ -125,8 +164,8 @@ pub(crate) fn read_file_header(reader: &mut impl Read) -> io::Result<u16> {
         return Err(invalid_data("playout journal has an invalid magic value"));
     }
 
-    // Format 2 adds Opus bounds. Format 3 retains that layout but marks
-    // corrected derived-track semantics. Format 1 remains readable.
+    // Format 2 adds Opus bounds. Format 3 adds routing time and event order.
+    // Formats 1 and 2 retain their historical semantics.
     let version = u16::from_le_bytes([header[8], header[9]]);
     if !matches!(
         version,
@@ -160,7 +199,8 @@ pub(crate) fn read_record(reader: &mut impl Read, format_version: u16) -> io::Re
 
     let expected_body_length = match format_version {
         LEGACY_FORMAT_VERSION => RECORD_BODY_LENGTH_V1,
-        PREVIOUS_FORMAT_VERSION | FORMAT_VERSION => RECORD_BODY_LENGTH_V2,
+        PREVIOUS_FORMAT_VERSION => RECORD_BODY_LENGTH_V2,
+        FORMAT_VERSION => RECORD_BODY_LENGTH_V3,
         version => {
             return Err(invalid_data(format!(
                 "unsupported playout journal version {version}"
@@ -229,6 +269,14 @@ pub(crate) fn read_record(reader: &mut impl Read, format_version: u16) -> io::Re
                 .try_into()
                 .expect("fixed decoded-sample-count slice"),
         ),
+        routing: (format_version == FORMAT_VERSION).then(|| RoutingStamp {
+            elapsed_nanos: u64::from_le_bytes(
+                body[31..39].try_into().expect("fixed playout time slice"),
+            ),
+            event_position: u64::from_le_bytes(
+                body[39..47].try_into().expect("fixed event position slice"),
+            ),
+        }),
     }))
 }
 
@@ -277,11 +325,12 @@ mod tests {
             ssrc: 123,
             decision: PlayoutDecision::Loss,
             decoded_samples: 1920,
+            routing: None,
         };
         let mut bytes = Vec::new();
         write_file_header(&mut bytes).unwrap();
         bytes[8..10].copy_from_slice(&PREVIOUS_FORMAT_VERSION.to_le_bytes());
-        write_record(&mut bytes, &record).unwrap();
+        write_format_two_record(&mut bytes, &record).unwrap();
         let mut reader = bytes.as_slice();
         let format = read_file_header(&mut reader).unwrap();
         assert_eq!(format, PREVIOUS_FORMAT_VERSION);
@@ -305,12 +354,20 @@ mod tests {
                 }),
             },
             decoded_samples: 960,
+            routing: Some(RoutingStamp {
+                elapsed_nanos: 123_456,
+                event_position: 42,
+            }),
         };
         let loss = PlayoutRecord {
             tick: 11,
             ssrc: 4326,
             decision: PlayoutDecision::Loss,
             decoded_samples: 960,
+            routing: Some(RoutingStamp {
+                elapsed_nanos: 123_456,
+                event_position: 42,
+            }),
         };
         let mut bytes = Vec::new();
 
@@ -341,6 +398,10 @@ mod tests {
             ssrc: 4326,
             decision: PlayoutDecision::Loss,
             decoded_samples: 960,
+            routing: Some(RoutingStamp {
+                elapsed_nanos: 123_456,
+                event_position: 42,
+            }),
         };
         let mut bytes = Vec::new();
 
@@ -363,6 +424,10 @@ mod tests {
             ssrc: 4326,
             decision: PlayoutDecision::Loss,
             decoded_samples: 960,
+            routing: Some(RoutingStamp {
+                elapsed_nanos: 123_456,
+                event_position: 42,
+            }),
         };
         let mut bytes = Vec::new();
 
@@ -396,6 +461,7 @@ mod tests {
                     opus_payload: None,
                 },
                 decoded_samples: 960,
+                routing: None,
             })
         );
     }
@@ -414,6 +480,10 @@ mod tests {
                 }),
             },
             decoded_samples: 960,
+            routing: Some(RoutingStamp {
+                elapsed_nanos: 123_456,
+                event_position: 42,
+            }),
         };
         let mut bytes = Vec::new();
 

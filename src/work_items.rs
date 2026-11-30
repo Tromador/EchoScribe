@@ -363,7 +363,10 @@ fn build_items_from_authority(
     }
     validate_tracks(session_directory, record.session_id.as_str(), &tracks)?;
 
-    let timeline = MappingTimeline::read(&session_directory.join(&record.files.events.path))?;
+    let timeline = MappingTimeline::read_for_session(
+        &session_directory.join(&record.files.events.path),
+        record.files.playout.format,
+    )?;
     if !timeline.unresolved_ssrcs().is_empty() {
         let mut unresolved = timeline
             .unresolved_ssrcs()
@@ -381,7 +384,7 @@ fn build_items_from_authority(
     let mut unattributed_ssrcs = HashSet::new();
     let replay =
         recover::replay_activity_session_files(session_directory, &record.files, |activity| {
-            match timeline.user_at(activity.ssrc, activity.elapsed_nanos) {
+            match timeline.resolve(activity.ssrc, activity.elapsed_nanos, activity.routing)? {
                 Some(discord_user_id) => attributed_frames.push(AttributedFrame {
                     discord_user_id,
                     tick: activity.tick,
@@ -1387,6 +1390,10 @@ mod tests {
                     ssrc,
                     decision: PlayoutDecision::Loss,
                     decoded_samples: u32::try_from(SAMPLES_PER_TICK).unwrap(),
+                    routing: Some(playout::RoutingStamp {
+                        elapsed_nanos: tick * 20_000_000,
+                        event_position: 3,
+                    }),
                 },
             )
             .unwrap();
