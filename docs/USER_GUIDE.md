@@ -18,7 +18,7 @@ join the configured Discord voice channel
     -> record until Ctrl-C
     -> finalise one aligned FLAC track per Discord user
     -> build chronological transcription work items
-    -> run faster-whisper locally
+    -> run Parakeet locally
     -> publish structured and plain-text transcripts
 ```
 
@@ -38,7 +38,7 @@ The current application provides:
 - durable recording journals;
 - live, session-aligned, per-user FLAC tracks;
 - deterministic track recovery from the journals;
-- chronological faster-whisper transcription;
+- chronological Parakeet transcription;
 - resumable transcription with durable progress;
 - complete, atomic retranscription of a finished session;
 - per-participant transcription exclusion without suppressing recording;
@@ -73,12 +73,11 @@ The repository is a Rust 2024-edition Cargo application. Install a current
 stable Rust toolchain, including Cargo. Build products are generated beneath
 `target/`; no executable is copied into the repository root.
 
-### 3.3 Python and faster-whisper
+### 3.3 Python and Parakeet
 
-Transcription uses a subordinate Python worker. Create one virtual environment
-at the repository root and install the pinned worker dependencies.
-
-POSIX:
+Transcription uses a subordinate Python worker. The pinned GPU environment
+has been qualified on WSL Ubuntu 24.04, Python 3.12 and RTX 5090.
+Create the repository-root virtual environment and install the requirements:
 
 ```sh
 python3 -m venv .venv
@@ -86,45 +85,22 @@ python3 -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Windows PowerShell:
+The requirements select PyTorch 2.15.0 with CUDA 13.4, TorchAudio 2.11.1,
+NeMo 3.0.0, standalone Silero VAD, SoundFile and the Hugging Face Hub client.
+A compatible NVIDIA driver is required. Native Windows installation is not
+currently qualified. CPU operation is not part of the qualified GPU setup.
 
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
+SoundFile reads each bounded FLAC range; TorchAudio resamples it to 16 kHz.
+The same environment runs the optional diagnostic replay helper.
 
-The installed runtime includes faster-whisper, CTranslate2, SoundFile, and the
-Hugging Face Hub client. The Hub client supplies the `hf` command; it is an
-indirect faster-whisper dependency rather than a separate EchoScribe
-requirement. Confirm that it is available after activating the virtual
-environment with:
+The public NeMo checkpoint is resolved through the Hugging Face cache.
+To pre-download only the required model:
 
 ```sh
-hf version
+hf download nvidia/parakeet-tdt-0.6b-v3 parakeet-tdt-0.6b-v3.nemo
 ```
 
-SoundFile extracts each bounded FLAC range supplied to Whisper; it is not an
-alternative recorder. The same environment runs the optional diagnostic replay
-helper described in section 10.15.
-
-With `device = "cuda"`, CTranslate2 also needs a compatible local NVIDIA/CUDA
-runtime. CPU operation can instead use settings such as `device = "cpu"` and a
-suitable CPU compute type. EchoScribe passes model, device, compute type, and
-beam settings to faster-whisper rather than trying to repair an incompatible
-runtime.
-
-The public model is downloaded into the normal Hugging Face cache when
-faster-whisper first needs it, unless it is already cached. A Hugging Face login
-is not normally required for the public model used by the example. To fetch the
-example's `large-v3` model before the first transcription, use:
-
-```sh
-hf download Systran/faster-whisper-large-v3
-```
-
-This populates the same cache used by faster-whisper. See Appendix A for model
-selection, download-size checks, and alternative model names.
+See Appendix A for cache details.
 
 ### 3.4 Choosing the Python interpreter
 
@@ -202,10 +178,10 @@ Git. The examples remain tracked.
 
 ### 5.1 Main configuration
 
-The complete version-1 schema is:
+The complete version-2 schema is:
 
 ```toml
-version = 1
+version = 2
 
 [discord]
 token = "replace-with-discord-bot-token"
@@ -220,14 +196,15 @@ diagnostic_wav = false
 file = "participants.toml"
 
 [transcription]
-model = "large-v3"
-language = "en"
+model = "nvidia/parakeet-tdt-0.6b-v3"
 device = "cuda"
-compute_type = "float16"
+decoding_strategy = "malsd_batch"
 beam_size = 5
 vocabulary_file = "vocabulary.txt"
 resume_rewind_seconds = 120
-lexical_no_speech_threshold = 0.60
+context_score = 1.0
+depth_scaling = 2.0
+boosting_tree_alpha = 1.0
 
 [segmentation]
 vad_enabled = false
@@ -238,22 +215,23 @@ Unknown or misspelt fields are rejected instead of being silently ignored.
 
 | Field | Meaning |
 |---|---|
-| `version` | Configuration format. The current value is `1`. |
+| `version` | Configuration format. The current value is `2`. |
 | `discord.token` | Bot token used only by live recording. Keep it private. |
 | `discord.guild_id` | Guild containing the voice channel. |
 | `discord.channel_id` | Voice channel EchoScribe joins. |
 | `recording.output_directory` | Parent directory for new session directories. |
 | `recording.diagnostic_wav` | Opt-in SSRC-keyed live WAV diagnostics. Defaults to `false` if omitted. |
 | `participants.file` | Operator-maintained participant context TOML. |
-| `transcription.model` | faster-whisper model name or model path understood by faster-whisper. |
-| `transcription.language` | Language passed to faster-whisper. |
-| `transcription.device` | CTranslate2 device, normally `cuda` or `cpu`. |
-| `transcription.compute_type` | CTranslate2 compute type, such as `float16` for the configured GPU. |
-| `transcription.beam_size` | Whisper beam size; must be greater than zero. |
-| `transcription.vocabulary_file` | Session-specific hotword phrase file. |
+| `transcription.model` | Hugging Face repository containing a native NeMo checkpoint named after the repository basename. |
+| `transcription.device` | PyTorch device, normally `cuda`. |
+| `transcription.decoding_strategy` | `malsd_batch` (qualified) or `greedy_batch`. |
+| `transcription.beam_size` | MALSD beam width; must be greater than zero. |
+| `transcription.vocabulary_file` | Session-specific phrase list. |
 | `transcription.resume_rewind_seconds` | Amount of committed transcription reconsidered after a known worker failure. `0` disables rewind. |
-| `transcription.lexical_no_speech_threshold` | Threshold for the unprompted lexical-speech qualification pass. Defaults to `0.60`. |
-| `segmentation.vad_enabled` | When true, admit complete work-item ranges through bundled Silero VAD before lexical qualification. When false, send every work item directly to lexical qualification. |
+| `transcription.context_score` | Score per phrase-tree transition. |
+| `transcription.depth_scaling` | Scaling factor for phrase-tree depth. |
+| `transcription.boosting_tree_alpha` | Phrase-tree weight; zero disables boosting. |
+| `segmentation.vad_enabled` | When true, standalone Silero gates complete work-item ranges before Parakeet. When false, every work item is decoded. |
 | `segmentation.merge_gap_ms` | Playout gaps no larger than this are merged for the same user. Must be greater than zero. |
 
 `output_directory`, the participant file, and the vocabulary file are resolved
@@ -263,13 +241,11 @@ to the shell's working directory.
 The current `merge_gap_ms = 750` is provisional tuning rather than an
 architectural promise.
 
-`lexical_no_speech_threshold` controls whether an unprompted Whisper segment
-is accepted as lexical speech before configured hotwords are used. Higher
-values are more permissive; lower values are more restrictive. The `0.60`
-default is tuned for EchoScribe's source-transcript use case: it retains
-useful short responses such as “okay” while deliberately allowing low-value
-acknowledgements, abandoned utterances, and speech-like non-verbal sounds to
-be rejected.
+The three phrase-boosting parameters must be finite and non-negative.
+The example values are the starting settings qualified on Zen. Model language
+recognition is automatic and inference uses FP32. When upgrading from schema
+version 1, replace the transcription settings and change the top-level version
+to 2. Keep unrelated settings and the participant snapshot schema unchanged.
 
 Offline work-item and transcription commands still require a structurally
 complete main TOML file. They load only the settings needed for their stage and
@@ -327,7 +303,7 @@ retranscription.
 
 ### 5.3 Transcription vocabulary
 
-The vocabulary file gives faster-whisper names, places, jargon, scientific
+The vocabulary file gives Parakeet names, places, jargon, scientific
 terms, and other specialist phrases which ordinary language modelling may
 miss.
 
@@ -339,7 +315,7 @@ miss.
 - Inline comments are not supported; a later `#` is part of the phrase.
 
 A missing, empty, or comment-only file produces a warning and transcription
-continues without hotwords. Other read errors and invalid UTF-8 stop the stage.
+continues without phrase boosting. Other read errors and invalid UTF-8 stop the stage.
 
 See `vocabulary.example.txt` for a commented example.
 
@@ -506,39 +482,17 @@ The master transcript includes formal contributions, side discussions, jokes,
 social chatter, and anything else captured. Relevance filtering belongs to a
 later downstream process.
 
-### 8.1 Known model-generated transcription artefacts
+### 8.1 Recognition errors
 
-Faster Whisper is a probabilistic speech-recognition model. Marginal,
-ambiguous, noisy, or very short audio can occasionally produce plausible but
-incorrect text.
+Parakeet is a probabilistic speech-recognition model. Marginal, ambiguous,
+noisy or very short audio can produce incorrect or empty text. Native phrase
+boosting biases token scores towards configured vocabulary but does not
+guarantee correct names or forbid other words.
 
-EchoScribe supplies the configured vocabulary to Faster Whisper as
-hotword context. This materially improves names, places, jargon, and specialist
-terminology. On an uncertain range, however, the same context can sometimes
-turn a short uncertain transcription into a fluent stock phrase learned by the
-model, such as:
-
-- `Thank you for watching.`
-- `Thank you for your support.`
-- generic video-outro or customer-support language.
-
-EchoScribe does not insert these phrases. Their presence alone does not mean
-that the recording is damaged, session authority is broken, or transcription
-files are corrupt. Nor should the audio be assumed to contain only silence:
-the initial decode may itself have produced a plausible but incorrect short
-hypothesis from uncertain audio.
-
-EchoScribe deliberately does not blacklist stock phrases. A phrase may
-occasionally be genuine speech, and removing visible text would not establish
-what the audio actually contained. Disabling vocabulary assistance would also
-materially reduce accuracy for proper names and specialist terminology.
-
-Participant recordings are retained so the source audio can be reviewed by a
-person, considered by later language-model processing while producing minutes
-or another report, or retranscribed in future with an improved Faster Whisper
-model or a different transcription backend. This is a known limitation of the
-current transcription backend, not a session-recovery procedure or a
-data-integrity fault.
+EchoScribe does not blacklist stock phrases or automatically rewrite uncertain
+hypotheses. The source recordings are retained for review, diagnostic replay
+and retranscription. Recognition errors do not by themselves establish a
+recording-integrity fault.
 
 ## 9. Workflow states
 
@@ -651,7 +605,7 @@ named by continuation even when their tracks are marked complete.
 
 ### 10.8 `echoscribe build-work-items <session> <config>`
 
-Builds `transcription/work-items.jsonl` without running Whisper. It requires
+Builds `transcription/work-items.jsonl` without running Parakeet. It requires
 `ready_for_transcription`, complete routine tracks, healthy required session
 artefacts, and safe attribution of all decoded activity.
 
@@ -675,17 +629,13 @@ After a known worker failure which has moved to `awaiting_operator` or
 failure protocol is applied.
 
 When `segmentation.vad_enabled = true`, the worker checks each complete
-extracted range with the Silero implementation bundled by the pinned
-faster-whisper package. A detected speech range is admitted in full to lexical
-qualification: VAD does not trim its beginning or end. A Silero-negative range
-is not sent to Whisper. It still receives a normal complete `results.jsonl`
-record with empty text so restart ordering remains intact, but no blank
-`Speaker:` line is written to the human transcript.
+resampled range using standalone Silero. VAD does not trim the range.
+Silero-negative ranges skip Parakeet; other ranges are decoded once with
+the configured phrase boosting. With VAD disabled every range is decoded.
+Rejected ranges and empty hypotheses receive normal complete JSONL results
+with empty text and no human-readable transcript line.
 
-A Silero-positive range next receives the unprompted lexical qualification
-described by `lexical_no_speech_threshold`. Configured hotwords are used only
-after that qualification accepts the range. The worker prints aggregate VAD
-accepted/rejected and lexical decision summaries on successful completion.
+The worker prints aggregate VAD and decode counts on successful completion.
 VAD loading or inference failure stops the worker rather than silently
 disabling the gate.
 
@@ -756,7 +706,7 @@ Discord-user-keyed routine tracks.
 
 ### 10.15 Python-only diagnostic replay
 
-`workers/faster-whisper/diagnose_ranges.py` replays selected existing work
+`workers/parakeet/diagnose_ranges.py` replays selected existing work
 items without changing workflow state, transcript authority, or published
 session artefacts. It is a diagnostic helper rather than an `echoscribe`
 subcommand.
@@ -765,7 +715,7 @@ Use the same Python environment as the production worker. Repeat `--sequence`
 to inspect several items in one model load:
 
 ```sh
-./.venv/bin/python workers/faster-whisper/diagnose_ranges.py \
+./.venv/bin/python workers/parakeet/diagnose_ranges.py \
   --config echoscribe.toml \
   --session recordings/session-... \
   --sequence 17 \
@@ -776,7 +726,7 @@ to inspect several items in one model load:
 PowerShell:
 
 ```powershell
-.\.venv\Scripts\python.exe workers\faster-whisper\diagnose_ranges.py `
+.\.venv\Scripts\python.exe workers\parakeet\diagnose_ranges.py `
   --config echoscribe.toml `
   --session recordings\session-... `
   --sequence 17 `
@@ -784,33 +734,17 @@ PowerShell:
   --output diagnostics\session-ranges.jsonl
 ```
 
-For each range, the helper prints acoustic measurements, padded and unpadded
-Silero results, and five decode comparisons in this output order:
+For each range, the helper prints acoustic measurements, the configured
+VAD admission decision (or null when disabled), and unboosted and boosted
+transcriptions of the same complete range. Both are decoded even if VAD
+rejects the range, to distinguish acoustic admission from decoder behaviour.
 
-1. `current_echoscribe` uses the current hotword-assisted decode settings on
-   the original complete range.
-2. `no_hotword_control` uses the same original range without hotwords.
-3. `craig_like_internal_vad` enables selected Craig-like internal-VAD
-   behaviour and word timestamps while retaining hotwords.
-4. `internal_vad_no_hotwords` uses the original complete range with internal
-   VAD and word timestamps enabled, but hotwords disabled.
-5. `explicit_silero_trimmed` explicitly decodes the concatenated unpadded
-   Silero speech spans and remains distinct from Faster Whisper's internal VAD.
-
-The Craig-like comparison tests selected behaviour from
-[CraigChat/runpod-worker-faster_whisper](https://github.com/CraigChat/runpod-worker-faster_whisper)
-only; it is not an exact reproduction of Craig's private production
-configuration. Likewise, the result labelled `current_echoscribe` is the
-current prompted decode stage, not a replay of the complete Silero and lexical
-admission pipeline. These comparisons gather evidence; none is presented as a
-recommended production replacement.
-
-`--output` is optional. When supplied, it is overwritten with one JSON object
-per requested work item. The repository-root `diagnostics/` directory is
-ignored by Git and is a suitable destination; create it first if it does not
-exist. Diagnostic JSONL is evidence for investigation, not session or
-transcript authority. The helper loads the model once, performs one untimed
-warm-up, and cleans its temporary bounded WAV files.
+`--output` is optional and must be outside the session directory. It is
+overwritten with one JSON object per requested work item. The repository-root
+`diagnostics/` directory is ignored by Git and is a suitable destination;
+create it first if necessary. Diagnostic JSONL is investigation evidence,
+not session or transcript authority. The model is loaded once; timings
+include first-use decoder overhead.
 
 ## 11. Recovery playbooks
 
@@ -958,11 +892,11 @@ This is non-fatal. Copy `vocabulary.example.txt`, create an empty
 ### Python worker is missing or cannot launch
 
 Confirm the repository still contains
-`workers/faster-whisper/transcription_worker.py`, then check the interpreter
+`workers/parakeet/transcription_worker.py`, then check the interpreter
 selection described in section 3.4. An explicitly empty
 `ECHOSCRIBE_PYTHON` is rejected.
 
-### `faster-whisper` or `soundfile` is not installed
+### NeMo or another worker dependency is not installed
 
 Activate the root `.venv` and install `requirements.txt`. Confirm EchoScribe is
 selecting that interpreter rather than a different system Python.
@@ -970,7 +904,7 @@ selecting that interpreter rather than a different system Python.
 ### CUDA or model load failure
 
 The worker exits non-zero and EchoScribe retains committed progress. Correct
-the model cache, driver, CUDA libraries, device, or compute-type setting, then
+the model cache, driver, CUDA libraries, or device setting, then
 use configured `continue`. Do not edit `results.jsonl` to make the error vanish.
 
 ### Session is awaiting operator action
@@ -1006,8 +940,8 @@ complete session, use `rebuild-transcript`.
 
 ### Expected speech is absent from the transcript
 
-An empty structured result may have been rejected by Silero or by the
-unprompted lexical qualification pass. Identify the corresponding sequence in
+An empty structured result may have been rejected by Silero or produced by
+Parakeet. Identify the corresponding sequence in
 the session-declared work manifest and use the diagnostic replay helper in
 section 10.15. Do not edit the result or transcript files to force acceptance.
 
@@ -1041,77 +975,18 @@ See the legacy directory's own README and detailed pipeline document for its
 operation. Do not install or invoke legacy requirements as part of the current
 workflow.
 
-## Appendix A. Faster Whisper models
+## Appendix A. Parakeet model and cache
 
-### Choosing a model
-
-The example configuration uses `large-v3`. It is a sound starting point when
-the available GPU and acceptable processing time can accommodate it. Smaller
-models require fewer resources and generally run faster, but transcription
-accuracy may fall. The practical result depends on the language, recording,
-hardware, and CTranslate2 compute type, so test alternatives against
-representative EchoScribe recordings before adopting one.
-
-Common faster-whisper model names include:
-
-| `transcription.model` | Intended use |
-|---|---|
-| `large-v3` | Full multilingual model and the EchoScribe example setting. |
-| `medium`, `small`, `base`, `tiny` | Progressively smaller multilingual models. |
-| `medium.en`, `small.en`, `base.en`, `tiny.en` | English-only variants; the benefit is greatest for the smallest models. |
-| `turbo` | Faster large-v3-derived model with a possible accuracy trade-off. |
-| `distil-large-v3` | Faster distilled English model; evaluate it as a different model rather than assuming identical output. |
-
-The [Faster Whisper project](https://github.com/SYSTRAN/faster-whisper#usage)
-documents the model names it supports and its own performance measurements.
-The [OpenAI Whisper model table](https://github.com/openai/whisper#available-models-and-languages)
-gives the underlying model families, approximate scale, language coverage, and
-relative speed. Its memory figures describe OpenAI Whisper rather than
-CTranslate2, so use them as model-selection guidance rather than an exact
-EchoScribe hardware requirement.
-
-`transcription.model` may also name a Hugging Face repository containing a
-CTranslate2-converted Whisper model, or a local converted-model directory.
-An arbitrary original Transformers checkpoint is not necessarily directly
-loadable by faster-whisper; see its
-[model-conversion guidance](https://github.com/SYSTRAN/faster-whisper#model-conversion).
-
-### Downloading the example model
-
-Activate EchoScribe's virtual environment first. Installing the pinned Python
-requirements installs `huggingface-hub`, which provides `hf`:
+The qualified checkpoint is [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3).
+The worker resolves the native `.nemo` file through the Hugging Face Hub
+client. Other model formats in the repository are not needed.
 
 ```sh
-hf version
+hf download nvidia/parakeet-tdt-0.6b-v3 parakeet-tdt-0.6b-v3.nemo
 ```
 
-Faster-whisper downloads a recognised model name automatically on first use.
-For the example configuration, it maps `large-v3` to the public
-`Systran/faster-whisper-large-v3` repository. Pre-download it with:
-
-```sh
-hf download Systran/faster-whisper-large-v3
-```
-
-The command downloads the repository into the normal Hugging Face cache and
-prints the cached snapshot path. Repeating it reuses files already present.
-Authentication is not normally required for this public repository.
-
-To inspect the transfer without downloading anything, including the amount not
-already cached, use:
-
-```sh
-hf download Systran/faster-whisper-large-v3 --dry-run
-```
-
-To inspect or verify the cache later, use:
-
-```sh
-hf cache ls
-hf cache verify Systran/faster-whisper-large-v3
-```
-
-The [Hugging Face CLI guide](https://huggingface.co/docs/huggingface_hub/en/guides/cli)
-documents download, authentication, cache-location, and cache-management
-options. Avoid copying cached snapshot files by hand: the cache is
-version-aware and should be managed through faster-whisper or `hf`.
+The normal cache is `~/.cache/huggingface/hub` unless overridden by Hugging
+Face environment settings. Use the Hub client to manage the cache rather
+than modifying snapshot files manually. Alternative repositories must
+provide a compatible NeMo transducer checkpoint; they are not automatically
+qualified by changing the model name.

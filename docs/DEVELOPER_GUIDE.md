@@ -43,7 +43,7 @@ The repository root is one Cargo application named `echoscribe`.
   decoded mono PCM, including the current Discord voice encryption and DAVE
   handling supported by Songbird.
 - Rust writes routine FLAC through `flac-codec`.
-- A repository-owned Python worker uses faster-whisper/CTranslate2 for local
+- A repository-owned Python worker uses Parakeet through NVIDIA NeMo for local
   transcription.
 - Python never edits `session.json` and is never workflow authority.
 
@@ -61,7 +61,7 @@ EchoScribe/
 ├── Cargo.lock
 ├── src/
 ├── workers/
-│   └── faster-whisper/
+│   └── parakeet/
 │       ├── diagnose_ranges.py
 │       ├── transcription_worker.py
 │       ├── requirements.txt
@@ -123,10 +123,10 @@ cargo run --release --manifest-path <root>/Cargo.toml -- <arguments>
 The Python worker owns only:
 
 - strict work-manifest parsing;
-- bounded source-range extraction with SoundFile;
-- optional bundled-Silero acoustic admission;
-- unprompted lexical qualification and prompted faster-whisper decoding;
-- one faster-whisper model instance;
+- bounded source-range extraction with SoundFile and in-memory TorchAudio resampling;
+- optional standalone Silero acoustic admission;
+- single-pass Parakeet decoding with native phrase boosting;
+- one Parakeet model instance;
 - sequential inference;
 - synchronised append of one result and one text line per item.
 
@@ -186,7 +186,7 @@ authoritative journals + events + tracks.json + participant snapshot
                               v
                    Rust transcription orchestrator
                               |
-                   one faster-whisper worker
+                   one Parakeet worker
                               |
                  +------------+-------------+
                  v                          v
@@ -636,11 +636,16 @@ authority does not know about.
 
 ### 13.2 Worker invocation
 
-Rust resolves `workers/faster-whisper/transcription_worker.py` from the
+Rust resolves `workers/parakeet/transcription_worker.py` from the
 compile-time Cargo root. It passes explicit paths, the next global sequence,
-model settings, the validated `vad_enabled` Boolean, the validated lexical
-no-speech threshold, and repeated hotword arguments. Python does not parse the
-main TOML.
+model repository, device, decoding strategy, beam width, the validated
+`vad_enabled` Boolean, three phrase-boosting parameters and repeated
+`--hotword=phrase` arguments. Python does not parse the main TOML.
+
+The main configuration schema is version 2; participant and persistent
+recording/result formats are unchanged. The decoding strategy is
+`malsd_batch` or `greedy_batch`; beam width must be positive, and context
+score, depth scaling and boosting tree alpha must be finite and non-negative.
 
 `ECHOSCRIBE_PYTHON` selects the interpreter when it is non-empty. Otherwise
 Rust prefers the repository-root virtual environment and then the platform
@@ -649,86 +654,49 @@ credentials or the mutable participant source. Vocabulary is resolved relative
 to the named configuration; missing, empty, and comment-only files are
 warning-only, while other read failures and invalid UTF-8 are fatal.
 
-The worker loads the model once and processes work items sequentially. For each
-item it:
+The worker validates the manifest and result-prefix count before loading one
+FP32 NeMo checkpoint per invocation. If there is no remaining work it exits
+without loading the model or VAD. For each remaining item it:
 
-1. verifies the strict manifest record;
-2. resolves the source inside the session directory;
-3. extracts only the requested mono 48 kHz range to a temporary WAV;
-4. when enabled, decodes the complete temporary range to 16 kHz and calls
-   faster-whisper's bundled Silero `get_speech_timestamps` API;
-5. rejects a Silero-negative range without invoking Whisper;
-6. decodes an admitted range in full without hotwords and accepts lexical
-   speech when at least one non-empty segment has `no_speech_prob` strictly
-   below the validated threshold;
-7. after lexical acceptance, decodes again with configured hotwords or reuses
-   the unprompted text when no hotwords are configured;
-8. normalises output to one physical text line;
-9. appends and synchronises the JSONL result;
-10. appends and synchronises the corresponding partial-text line only when the
+1. resolves the source inside the session directory;
+2. reads only the requested mono 48 kHz range using SoundFile;
+3. resamples the bounded range to 16 kHz in memory using TorchAudio;
+4. if configured, checks the complete range using standalone Silero VAD;
+5. skips inference on a Silero-negative range, otherwise decodes the complete
+   range once with the configured Parakeet decoder and native phrase tree;
+6. normalises the best hypothesis to one physical text line;
+7. appends and synchronises the JSONL result;
+8. appends and synchronises the corresponding partial-text line only when the
    normalised text is non-empty.
 
-Silero rejection is final. It commits the normal complete result with empty
-text, skips both Whisper passes, and emits no human-readable transcript line.
-Silero acceptance changes no range boundary and proceeds to lexical
-qualification over the same complete temporary audio.
-
-The default analyser uses the API and `silero_vad_v6.onnx` asset shipped by
-pinned faster-whisper 1.2.1. It introduces no Torch/TorchHub model, download,
-or runtime dependency. Loading or inference errors propagate as worker
-failure. Aggregate VAD accepted/rejected counts and lexical accepted,
-empty-rejected, and high-no-speech-rejected counts are emitted only at worker
-completion.
+Both VAD rejection and an empty hypothesis commit a normal complete result
+with empty text. Silero acceptance does not trim the range. The VAD model is
+loaded once per invocation when enabled; load or inference errors propagate
+as worker failure. Aggregate VAD and decode counts are emitted on completion.
 
 The requested end is rounded from milliseconds to frames. Clamping to physical
 EOF is allowed only for the maximum 47-frame 48 kHz rounding discrepancy. A
-larger source shortfall fails before either output is committed.
+larger source shortfall or short read fails before either output is committed.
 
-### 13.3 Known prompted-decode artefacts and accepted boundary
+### 13.3 Native phrase boosting
 
-The production admission and decode sequence is deliberately explicit:
+The configured Hugging Face repository supplies a native NeMo checkpoint
+named after the repository basename with a `.nemo` suffix. The qualified
+model is `nvidia/parakeet-tdt-0.6b-v3`. Language recognition is automatic;
+there is no separate language or compute-type setting.
 
-1. extract the exact complete work-item range;
-2. when configured, reject a bundled-Silero-negative range before Whisper;
-3. decode a Silero-admitted range without hotwords;
-4. accept lexical speech when at least one non-empty segment has
-   `no_speech_prob` strictly below the configured lexical threshold;
-5. if accepted, either reuse that unprompted text when no hotwords are
-   configured or decode the same complete range again with hotwords and
-   publish the prompted result.
+The decoder uses NeMo's GPU boosting tree to bias token scores, not a
+natural-language prompt. The qualified settings are MALSD batched beam search
+with width 5, context score 1.0, depth scaling 2.0 and boosting tree alpha 1.0.
+A missing vocabulary or zero alpha disables phrase boosting. The worker
+explicitly requests the best hypothesis, overriding the checkpoint's N-best
+setting. The alternate greedy batched strategy is exposed but has not yet
+been GPU-qualified.
 
-A marginal range can produce a short, plausible unprompted hypothesis and
-narrowly pass lexical qualification. The prompted pass can then replace it
-with a fluent stock phrase which is poorly related, or unrelated, to the
-apparent acoustic content.
-
-Faster Whisper hotwords are decoder context or bias. They are not a hard
-vocabulary mapping, a protected list of allowed substitutions, a
-natural-language instruction, or a guarantee that the result contains one of
-the supplied terms. Their influence can change the probability distribution
-of the complete decode rather than merely correcting a proper noun's spelling.
-That can make an ordinary low-confidence ASR mistake much more conspicuous; it
-does not prove that the range was originally classified as non-speech.
-
-Diagnostic evidence from the investigated session showed that affected ranges
-already produced non-empty unprompted hypotheses and passed the configured
-lexical threshold before the prompted pass. This is evidence for the observed
-mechanism, not a claim that every stock phrase has the same cause.
-
-The current engineering decision is:
-
-- do not blacklist recognised stock phrases;
-- do not automatically reconcile prompted and unprompted text semantically;
-- retain vocabulary assistance because it materially improves proper names and
-  specialist terminology;
-- retain recordings and atomic retranscription so improved models or other
-  backends can be used later.
-
-Filtering could merely replace a conspicuous error with less obvious incorrect
-text without recovering the true speech. The behaviour is therefore accepted
-as a known limitation of the current transcription backend at the current
-reasonable engineering boundary. Threshold tuning, phrase suppression, and
-internal VAD have not been established as solutions.
+The previous Whisper two-pass lexical gate has no equivalent in this worker.
+Recognition remains probabilistic; no confidence threshold, stock-phrase
+blacklist or semantic reconciliation is applied. Retained source audio and
+atomic retranscription allow recognition errors to be investigated and corrected.
 
 ### 13.4 Result authority
 
@@ -754,43 +722,24 @@ newline.
 
 ### 13.5 Diagnostic replay harness
 
-`diagnose_ranges.py` reads the work-manifest path declared by `session.json`
-and selects exactly the repeatable `--sequence` arguments supplied by the
-operator. It applies the production source-containment and bounded mono 48 kHz
-range extraction semantics, but neither takes the session operation lease nor
-changes session authority. An optional `--output` path is the operator's only
-requested diagnostic output and contains non-authoritative JSONL. Normal model
-cache behaviour still applies when faster-whisper resolves the configured
-model.
+`workers/parakeet/diagnose_ranges.py` reads the work-manifest path declared
+by `session.json`, validates its records and selects the repeatable
+`--sequence` arguments in requested order. It uses production bounded
+range extraction, resampling, model loading, decoding configuration and VAD.
+It does not take the session operation lease or change session authority.
 
-The helper loads the configured model once and performs an untimed warm-up. It
-records range acoustics, bundled Silero timestamps with production-default and
-zero-padding options, and five decode paths in stable output order:
+The helper loads one model and compares unboosted and configured boosted
+decoding of each complete range, even when configured VAD rejects the range.
+It records the VAD admission decision (null when disabled), resampled
+acoustic measurements including 20 ms frame RMS, work-item provenance,
+configured vocabulary and decoder settings, and text and elapsed decode
+time for both paths. Timings include first-use decoder overhead; they are not
+steady-state benchmarks.
 
-1. `current_echoscribe`: current hotword-assisted decode settings over the
-   original complete range;
-2. `no_hotword_control`: the same original range without hotwords;
-3. `craig_like_internal_vad`: selected Craig-like internal VAD with hotwords
-   and word timestamps;
-4. `internal_vad_no_hotwords`: the original complete range with internal VAD
-   and word timestamps, but without hotwords;
-5. `explicit_silero_trimmed`: explicit decoding of concatenated unpadded Silero
-   speech spans, separate from Faster Whisper's internal VAD path.
-
-The third path samples behaviour from
-[CraigChat/runpod-worker-faster_whisper](https://github.com/CraigChat/runpod-worker-faster_whisper)
-and is only a selected behavioural comparison, not an exact reproduction of
-Craig's private production configuration. The `current_echoscribe` label
-denotes the prompted production decode settings, not the complete current
-two-stage admission path. No diagnostic path is a recommended production
-replacement. The harness deliberately retains richer segment
-evidence than durable results, including timing, temperature, average log
-probability, compression ratio, no-speech probability, optional word timing,
-input duration, and timestamp overrun.
-
-Diagnostic tests inject model, VAD, clock, audio, and range collaborators. They
-must stay deterministic, offline, and responsible for proving temporary-file
-cleanup.
+Optional `--output` writes diagnostic JSONL outside the session directory.
+These records are investigation evidence, not transcript authority. Tests
+substitute the model, decoder configuration, VAD, range and clock collaborators
+and require no real model or GPU.
 
 ## 14. Transcription failure, restart, and completion
 
@@ -1089,7 +1038,7 @@ reason to filter the master record.
 ## 19. Testing and verification
 
 Tests live beside Rust modules under `#[cfg(test)]`; Python worker tests live in
-`workers/faster-whisper/tests/`.
+`workers/parakeet/tests/`.
 
 Prefer focused checks during development:
 
@@ -1110,14 +1059,14 @@ Run Python worker tests without loading a real model:
 
 ```sh
 ./.venv/bin/python -m unittest discover \
-  -s workers/faster-whisper/tests -p 'test_*.py'
+  -s workers/parakeet/tests -p 'test_*.py'
 ```
 
 Windows PowerShell:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover `
-  -s workers\faster-whisper\tests -p "test_*.py"
+  -s workers\parakeet\tests -p "test_*.py"
 ```
 
 The worker tests use fake models/range extractors and deliberately small local
@@ -1131,9 +1080,9 @@ worker surface with:
 
 ```sh
 ./.venv/bin/python -m flake8 \
-  workers/faster-whisper/transcription_worker.py \
-  workers/faster-whisper/diagnose_ranges.py \
-  workers/faster-whisper/tests
+  workers/parakeet/transcription_worker.py \
+  workers/parakeet/diagnose_ranges.py \
+  workers/parakeet/tests
 ```
 
 Live Discord and GPU acceptance are separate operator-run checks. Useful live
@@ -1181,7 +1130,7 @@ The following are extension points, not partially hidden features:
   range refiner remains a no-op and published ranges are unchanged;
 - transcription begins after recording, not live;
 - one Python worker handles one session;
-- work items do not condition Whisper on previous item text;
+- work items are decoded independently without previous item text;
 - the master transcript performs no relevance filtering;
 - there is no automated report, minutes, or live-assistance stage;
 - transcription is local; cloud processing, Runpod, and deployment to Mort are

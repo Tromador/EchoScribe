@@ -11,14 +11,14 @@ conversations where recoverability, speaker identity, and a shared timeline
 matter.
 
 The operator-facing application is Rust. It owns recording, recovery, workflow
-state and Python process orchestration. Faster-whisper runs as a subordinate
+state and Python process orchestration. NVIDIA Parakeet via NeMo runs as a subordinate
 worker and never modifies `session.json`.
 
 ## Repository layout
 
 ```text
 Cargo.toml, src/                  Rust application
-workers/faster-whisper/          Python transcription worker and dependencies
+workers/parakeet/          Python transcription worker and dependencies
 docs/                            User and developer guides
 archive/legacy-pipeline/         Historical pre-rewrite implementation
 echoscribe.ps1, echoscribe.sh    Convenience launchers
@@ -44,13 +44,7 @@ python3 -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Windows PowerShell:
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
+The pinned GPU environment is qualified on WSL Ubuntu 24.04 with an RTX 5090. Native Windows installation is not currently qualified.
 
 EchoScribe uses `ECHOSCRIBE_PYTHON` when explicitly set. Otherwise it prefers
 the root `.venv` interpreter and then falls back to the platform Python command.
@@ -143,5 +137,5 @@ contributors can make their own informed choice about AI-assisted software.
 [![AI-assisted with ChatGPT](https://img.shields.io/badge/AI_assisted-ChatGPT-74AA9C?logo=openai&logoColor=white)](https://openai.com/chatgpt/overview/)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_edition-000000?logo=rust&logoColor=white)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
 [![Discord voice: Songbird](https://img.shields.io/badge/Discord_voice-Songbird-5865F2?logo=discord&logoColor=white)](https://docs.rs/songbird/latest/songbird/)
-[![Transcription: faster-whisper](https://img.shields.io/badge/Transcription-faster--whisper-3776AB?logo=python&logoColor=white)](https://github.com/SYSTRAN/faster-whisper)
+[![Transcription: Parakeet](https://img.shields.io/badge/Transcription-Parakeet-76B900?logo=nvidia&logoColor=white)](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
 [![License: BSD 3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-3A7D44)](https://spdx.org/licenses/BSD-3-Clause.html)

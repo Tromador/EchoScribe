@@ -1,4 +1,4 @@
-# EchoScribe faster-whisper vocabulary
+# EchoScribe Parakeet vocabulary
 #
 # Copy this file to vocabulary.txt, then replace these examples with terms
 # specific to the conversations you record. The vocabulary path is configured by
@@ -8,7 +8,7 @@
 # is removed, while blank lines are ignored.
 #
 # A line whose first non-whitespace character is # is a comment. Inline comments
-# are not supported: a # appearing later in a phrase is sent to faster-whisper
+# are not supported: a # appearing later in a phrase is sent to Parakeet
 # as part of that phrase.
 
 Bose-Einstein condensate
