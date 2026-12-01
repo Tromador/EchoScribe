@@ -1,1 +1,1 @@
--r workers/faster-whisper/requirements.txt
+-r workers/parakeet/requirements.txt
