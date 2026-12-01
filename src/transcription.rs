@@ -274,18 +274,14 @@ impl WorkerProcess for SystemWorker {
             .arg(invocation.next_sequence.to_string())
             .arg("--model")
             .arg(&invocation.settings.model)
-            .arg("--language")
-            .arg(&invocation.settings.language)
             .arg("--device")
             .arg(&invocation.settings.device)
-            .arg("--compute-type")
-            .arg(&invocation.settings.compute_type)
+            .arg("--decoding-strategy")
+            .arg(&invocation.settings.decoding_strategy)
             .arg("--beam-size")
             .arg(invocation.settings.beam_size.to_string())
             .args(vad_worker_arguments(invocation.settings.vad_enabled))
-            .args(lexical_threshold_worker_arguments(
-                invocation.settings.lexical_no_speech_threshold,
-            ));
+            .args(boosting_worker_arguments(invocation.settings));
         append_hotword_arguments(&mut command, &invocation.settings.hotwords);
 
         let status = command.status().with_context(|| {
@@ -309,10 +305,14 @@ fn vad_worker_arguments(enabled: bool) -> [OsString; 2] {
     ]
 }
 
-fn lexical_threshold_worker_arguments(threshold: f64) -> [OsString; 2] {
+fn boosting_worker_arguments(settings: &OfflineTranscriptionConfig) -> [OsString; 6] {
     [
-        OsString::from("--lexical-no-speech-threshold"),
-        OsString::from(threshold.to_string()),
+        OsString::from("--context-score"),
+        OsString::from(settings.context_score.to_string()),
+        OsString::from("--depth-scaling"),
+        OsString::from(settings.depth_scaling.to_string()),
+        OsString::from("--boosting-tree-alpha"),
+        OsString::from(settings.boosting_tree_alpha.to_string()),
     ]
 }
 
@@ -1870,7 +1870,7 @@ fn application_root() -> &'static Path {
 fn worker_script_path() -> PathBuf {
     application_root()
         .join("workers")
-        .join("faster-whisper")
+        .join("parakeet")
         .join("transcription_worker.py")
 }
 
@@ -1912,7 +1912,7 @@ mod tests {
         results_path: PathBuf,
         transcript_path: PathBuf,
         hotwords: Vec<String>,
-        lexical_no_speech_threshold: String,
+        boosting_arguments: [OsString; 6],
     }
 
     struct FakeWorker {
@@ -1968,10 +1968,7 @@ mod tests {
                 results_path: invocation.results_path.to_owned(),
                 transcript_path: invocation.transcript_path.to_owned(),
                 hotwords: invocation.settings.hotwords.clone(),
-                lexical_no_speech_threshold: invocation
-                    .settings
-                    .lexical_no_speech_threshold
-                    .to_string(),
+                boosting_arguments: boosting_worker_arguments(invocation.settings),
             });
             if self.commit_all {
                 commit_remaining_results(invocation, usize::MAX)?;
@@ -2009,10 +2006,7 @@ mod tests {
                 results_path: invocation.results_path.to_owned(),
                 transcript_path: invocation.transcript_path.to_owned(),
                 hotwords: invocation.settings.hotwords.clone(),
-                lexical_no_speech_threshold: invocation
-                    .settings
-                    .lexical_no_speech_threshold
-                    .to_string(),
+                boosting_arguments: boosting_worker_arguments(invocation.settings),
             });
             commit_remaining_results(invocation, self.count)?;
             Ok(WorkerExit {
@@ -2161,7 +2155,7 @@ mod tests {
             worker_script_path(),
             application_root()
                 .join("workers")
-                .join("faster-whisper")
+                .join("parakeet")
                 .join("transcription_worker.py")
         );
     }
@@ -2175,17 +2169,6 @@ mod tests {
         assert_eq!(
             vad_worker_arguments(false),
             [OsString::from("--vad-enabled"), OsString::from("false")]
-        );
-    }
-
-    #[test]
-    fn worker_arguments_include_validated_lexical_threshold() {
-        assert_eq!(
-            lexical_threshold_worker_arguments(0.75),
-            [
-                OsString::from("--lexical-no-speech-threshold"),
-                OsString::from("0.75")
-            ]
         );
     }
 
@@ -2410,7 +2393,18 @@ mod tests {
             invocations[0].hotwords,
             ["Emperor Coaltongue", "Dragon Lance"]
         );
-        assert_eq!(invocations[0].lexical_no_speech_threshold, "0.6");
+        assert_eq!(
+            invocations[0].boosting_arguments,
+            [
+                "--context-score",
+                "1",
+                "--depth-scaling",
+                "2",
+                "--boosting-tree-alpha",
+                "1"
+            ]
+            .map(OsString::from)
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -3764,7 +3758,7 @@ mod tests {
         fs::write(
             &config_path,
             r#"
-version = 1
+version = 2
 
 [discord]
 token = ""
@@ -3779,12 +3773,14 @@ file = "missing-participants.toml"
 
 [transcription]
 model = "test-model"
-language = "en"
 device = "cpu"
-compute_type = "int8"
+decoding_strategy = "malsd_batch"
 beam_size = 1
 vocabulary_file = "vocabulary.txt"
 resume_rewind_seconds = 120
+context_score = 1.0
+depth_scaling = 2.0
+boosting_tree_alpha = 1.0
 
 [segmentation]
 vad_enabled = false

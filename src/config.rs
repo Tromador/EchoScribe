@@ -14,8 +14,7 @@ use serenity::all::{ChannelId, GuildId};
 
 use crate::participants::ParticipantContext;
 
-const SUPPORTED_CONFIG_VERSION: u32 = 1;
-const DEFAULT_LEXICAL_NO_SPEECH_THRESHOLD: f64 = 0.60;
+const SUPPORTED_CONFIG_VERSION: u32 = 2;
 
 // These private `File*` types describe the on-disk schema. The public crate
 // types below contain validated and resolved values used by the application.
@@ -56,14 +55,14 @@ struct FileParticipantsConfig {
 #[serde(deny_unknown_fields)]
 struct FileTranscriptionConfig {
     model: String,
-    language: String,
     device: String,
-    compute_type: String,
+    decoding_strategy: String,
     beam_size: u32,
     vocabulary_file: PathBuf,
     resume_rewind_seconds: u64,
-    #[serde(default = "default_lexical_no_speech_threshold")]
-    lexical_no_speech_threshold: f64,
+    context_score: f64,
+    depth_scaling: f64,
+    boosting_tree_alpha: f64,
 }
 
 #[derive(Deserialize)]
@@ -84,13 +83,14 @@ pub(crate) struct RecordingConfig {
 /// Validated transcription settings retained for later implementation slices.
 pub(crate) struct TranscriptionConfig {
     pub(crate) model: String,
-    pub(crate) language: String,
     pub(crate) device: String,
-    pub(crate) compute_type: String,
+    pub(crate) decoding_strategy: String,
     pub(crate) beam_size: u32,
     pub(crate) vocabulary_file: PathBuf,
     pub(crate) resume_rewind_seconds: u64,
-    pub(crate) lexical_no_speech_threshold: f64,
+    pub(crate) context_score: f64,
+    pub(crate) depth_scaling: f64,
+    pub(crate) boosting_tree_alpha: f64,
 }
 
 #[derive(Debug)]
@@ -98,12 +98,13 @@ pub(crate) struct TranscriptionConfig {
 /// Discord and the mutable participant source.
 pub(crate) struct OfflineTranscriptionConfig {
     pub(crate) model: String,
-    pub(crate) language: String,
     pub(crate) device: String,
-    pub(crate) compute_type: String,
+    pub(crate) decoding_strategy: String,
     pub(crate) beam_size: u32,
     pub(crate) resume_rewind_seconds: u64,
-    pub(crate) lexical_no_speech_threshold: f64,
+    pub(crate) context_score: f64,
+    pub(crate) depth_scaling: f64,
+    pub(crate) boosting_tree_alpha: f64,
     pub(crate) vad_enabled: bool,
     pub(crate) hotwords: Vec<String>,
     pub(crate) vocabulary_warning: Option<String>,
@@ -123,31 +124,19 @@ impl OfflineTranscriptionConfig {
                 SUPPORTED_CONFIG_VERSION
             );
         }
-        validate_nonempty("transcription.model", &file.transcription.model)?;
-        validate_nonempty("transcription.language", &file.transcription.language)?;
-        validate_nonempty("transcription.device", &file.transcription.device)?;
-        validate_nonempty(
-            "transcription.compute_type",
-            &file.transcription.compute_type,
-        )?;
-        if file.transcription.beam_size == 0 {
-            bail!("transcription.beam_size must be greater than zero");
-        }
-        if file.transcription.vocabulary_file.as_os_str().is_empty() {
-            bail!("transcription.vocabulary_file must not be empty");
-        }
-        validate_lexical_no_speech_threshold(file.transcription.lexical_no_speech_threshold)?;
+        validate_transcription(&file.transcription)?;
 
         let vocabulary_path = resolve_path(path, file.transcription.vocabulary_file);
         let (hotwords, vocabulary_warning) = load_vocabulary(&vocabulary_path)?;
         Ok(Self {
             model: file.transcription.model,
-            language: file.transcription.language,
             device: file.transcription.device,
-            compute_type: file.transcription.compute_type,
+            decoding_strategy: file.transcription.decoding_strategy,
             beam_size: file.transcription.beam_size,
             resume_rewind_seconds: file.transcription.resume_rewind_seconds,
-            lexical_no_speech_threshold: file.transcription.lexical_no_speech_threshold,
+            context_score: file.transcription.context_score,
+            depth_scaling: file.transcription.depth_scaling,
+            boosting_tree_alpha: file.transcription.boosting_tree_alpha,
             vad_enabled: file.segmentation.vad_enabled,
             hotwords,
             vocabulary_warning,
@@ -235,20 +224,7 @@ impl Config {
             bail!("recording.output_directory must not be empty");
         }
 
-        validate_nonempty("transcription.model", &file.transcription.model)?;
-        validate_nonempty("transcription.language", &file.transcription.language)?;
-        validate_nonempty("transcription.device", &file.transcription.device)?;
-        validate_nonempty(
-            "transcription.compute_type",
-            &file.transcription.compute_type,
-        )?;
-        if file.transcription.beam_size == 0 {
-            bail!("transcription.beam_size must be greater than zero");
-        }
-        if file.transcription.vocabulary_file.as_os_str().is_empty() {
-            bail!("transcription.vocabulary_file must not be empty");
-        }
-        validate_lexical_no_speech_threshold(file.transcription.lexical_no_speech_threshold)?;
+        validate_transcription(&file.transcription)?;
         if file.participants.file.as_os_str().is_empty() {
             bail!("participants.file must not be empty");
         }
@@ -273,13 +249,14 @@ impl Config {
             participants,
             transcription: TranscriptionConfig {
                 model: file.transcription.model,
-                language: file.transcription.language,
                 device: file.transcription.device,
-                compute_type: file.transcription.compute_type,
+                decoding_strategy: file.transcription.decoding_strategy,
                 beam_size: file.transcription.beam_size,
                 vocabulary_file,
                 resume_rewind_seconds: file.transcription.resume_rewind_seconds,
-                lexical_no_speech_threshold: file.transcription.lexical_no_speech_threshold,
+                context_score: file.transcription.context_score,
+                depth_scaling: file.transcription.depth_scaling,
+                boosting_tree_alpha: file.transcription.boosting_tree_alpha,
             },
             segmentation: SegmentationConfig {
                 vad_enabled: file.segmentation.vad_enabled,
@@ -347,15 +324,29 @@ fn validate_nonempty(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn default_lexical_no_speech_threshold() -> f64 {
-    DEFAULT_LEXICAL_NO_SPEECH_THRESHOLD
-}
-
-fn validate_lexical_no_speech_threshold(value: f64) -> Result<()> {
-    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-        bail!(
-            "transcription.lexical_no_speech_threshold must be a finite value from 0.0 through 1.0"
-        );
+fn validate_transcription(config: &FileTranscriptionConfig) -> Result<()> {
+    validate_nonempty("transcription.model", &config.model)?;
+    validate_nonempty("transcription.device", &config.device)?;
+    if !matches!(
+        config.decoding_strategy.as_str(),
+        "malsd_batch" | "greedy_batch"
+    ) {
+        bail!("transcription.decoding_strategy must be malsd_batch or greedy_batch");
+    }
+    if config.beam_size == 0 {
+        bail!("transcription.beam_size must be greater than zero");
+    }
+    if config.vocabulary_file.as_os_str().is_empty() {
+        bail!("transcription.vocabulary_file must not be empty");
+    }
+    for (field, value) in [
+        ("context_score", config.context_score),
+        ("depth_scaling", config.depth_scaling),
+        ("boosting_tree_alpha", config.boosting_tree_alpha),
+    ] {
+        if !value.is_finite() || value < 0.0 {
+            bail!("transcription.{field} must be a finite non-negative value");
+        }
     }
     Ok(())
 }
@@ -382,7 +373,7 @@ mod tests {
     use super::*;
 
     const VALID_CONFIG: &str = r#"
-version = 1
+version = 2
 
 [discord]
 token = "test-token"
@@ -396,13 +387,15 @@ output_directory = "recordings"
 file = "participants.toml"
 
 [transcription]
-model = "large-v3"
-language = "en"
+model = "nvidia/parakeet-tdt-0.6b-v3"
 device = "cuda"
-compute_type = "float16"
+decoding_strategy = "malsd_batch"
 beam_size = 5
 vocabulary_file = "vocabulary.txt"
 resume_rewind_seconds = 120
+context_score = 1.0
+depth_scaling = 2.0
+boosting_tree_alpha = 1.0
 
 [segmentation]
 vad_enabled = false
@@ -422,7 +415,9 @@ merge_gap_ms = 750
         assert_eq!(config.channel_id.get(), 456);
         assert!(!config.recording.diagnostic_wav);
         assert_eq!(config.transcription.resume_rewind_seconds, 120);
-        assert_eq!(config.transcription.lexical_no_speech_threshold, 0.60);
+        assert_eq!(config.transcription.context_score, 1.0);
+        assert_eq!(config.transcription.depth_scaling, 2.0);
+        assert_eq!(config.transcription.boosting_tree_alpha, 1.0);
         assert!(!config.segmentation.vad_enabled);
         assert_eq!(config.segmentation.merge_gap_ms, 750);
 
@@ -462,9 +457,12 @@ merge_gap_ms = 750
 
         let config = OfflineTranscriptionConfig::load(&config_path).unwrap();
 
-        assert_eq!(config.model, "large-v3");
+        assert_eq!(config.model, "nvidia/parakeet-tdt-0.6b-v3");
         assert_eq!(config.resume_rewind_seconds, 120);
-        assert_eq!(config.lexical_no_speech_threshold, 0.60);
+        assert_eq!(config.decoding_strategy, "malsd_batch");
+        assert_eq!(config.context_score, 1.0);
+        assert_eq!(config.depth_scaling, 2.0);
+        assert_eq!(config.boosting_tree_alpha, 1.0);
         assert!(config.vad_enabled);
         assert_eq!(config.hotwords, ["Emperor Coaltongue", "Dragon Lance"]);
         assert_eq!(config.vocabulary_warning, None);
@@ -540,10 +538,10 @@ merge_gap_ms = 750
     fn rejects_unsupported_version() {
         let directory = test_directory("bad-version");
         write_participants(&directory, "version = 1\n");
-        let input = VALID_CONFIG.replace("version = 1", "version = 2");
+        let input = VALID_CONFIG.replace("version = 2", "version = 1");
         let error = parse_error(&input, &directory.join("echoscribe.toml"));
 
-        assert!(error.contains("unsupported configuration version 2; expected 1"));
+        assert!(error.contains("unsupported configuration version 1; expected 2"));
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -592,51 +590,63 @@ merge_gap_ms = 750
     }
 
     #[test]
-    fn loads_explicit_lexical_no_speech_threshold() {
-        let directory = test_directory("lexical-threshold");
+    fn loads_explicit_boosting_parameters() {
+        let directory = test_directory("boost-parameters");
         write_participants(&directory, "version = 1\n");
-        let input = with_lexical_threshold("0.6");
+        let input = VALID_CONFIG
+            .replace("context_score = 1.0", "context_score = 0.5")
+            .replace("depth_scaling = 2.0", "depth_scaling = 3.0")
+            .replace("boosting_tree_alpha = 1.0", "boosting_tree_alpha = 0.0");
         let config_path = directory.join("echoscribe.toml");
         fs::write(&config_path, &input).unwrap();
 
         let config = Config::from_toml(&input, &config_path).unwrap();
         let offline = OfflineTranscriptionConfig::load(&config_path).unwrap();
-
-        assert_eq!(config.transcription.lexical_no_speech_threshold, 0.6);
-        assert_eq!(offline.lexical_no_speech_threshold, 0.6);
+        assert_eq!(config.transcription.context_score, 0.5);
+        assert_eq!(config.transcription.depth_scaling, 3.0);
+        assert_eq!(config.transcription.boosting_tree_alpha, 0.0);
+        assert_eq!(offline.context_score, 0.5);
+        assert_eq!(offline.depth_scaling, 3.0);
+        assert_eq!(offline.boosting_tree_alpha, 0.0);
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
-    fn rejects_lexical_no_speech_threshold_outside_probability_range() {
-        for value in ["-0.01", "1.01"] {
-            let directory = test_directory("lexical-threshold-range");
-            write_participants(&directory, "version = 1\n");
-
-            let error = parse_error(
-                &with_lexical_threshold(value),
-                &directory.join("echoscribe.toml"),
-            );
-
-            assert!(error.contains("must be a finite value from 0.0 through 1.0"));
-            fs::remove_dir_all(directory).unwrap();
+    fn rejects_invalid_boosting_parameters_in_both_loaders() {
+        let directory = test_directory("boost-invalid");
+        write_participants(&directory, "version = 1\n");
+        let config_path = directory.join("echoscribe.toml");
+        for (field, original) in [
+            ("context_score", "1.0"),
+            ("depth_scaling", "2.0"),
+            ("boosting_tree_alpha", "1.0"),
+        ] {
+            for value in ["-0.01", "nan", "inf", "-inf"] {
+                let input = VALID_CONFIG.replace(
+                    &format!("{field} = {original}"),
+                    &format!("{field} = {value}"),
+                );
+                let expected = format!("transcription.{field} must be a finite non-negative value");
+                assert!(parse_error(&input, &config_path).contains(&expected));
+                fs::write(&config_path, &input).unwrap();
+                let error = OfflineTranscriptionConfig::load(&config_path).unwrap_err();
+                assert!(format!("{error:#}").contains(&expected));
+            }
         }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
-    fn rejects_non_finite_lexical_no_speech_threshold() {
-        for value in ["nan", "inf", "-inf"] {
-            let directory = test_directory("lexical-threshold-finite");
-            write_participants(&directory, "version = 1\n");
-
-            let error = parse_error(
-                &with_lexical_threshold(value),
-                &directory.join("echoscribe.toml"),
-            );
-
-            assert!(error.contains("must be a finite value from 0.0 through 1.0"));
-            fs::remove_dir_all(directory).unwrap();
-        }
+    fn rejects_unsupported_decoding_strategy() {
+        let directory = test_directory("strategy-invalid");
+        write_participants(&directory, "version = 1\n");
+        let input = VALID_CONFIG.replace("malsd_batch", "beam");
+        let config_path = directory.join("echoscribe.toml");
+        assert!(parse_error(&input, &config_path).contains("transcription.decoding_strategy"));
+        fs::write(&config_path, &input).unwrap();
+        let error = OfflineTranscriptionConfig::load(&config_path).unwrap_err();
+        assert!(format!("{error:#}").contains("transcription.decoding_strategy"));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -654,13 +664,6 @@ merge_gap_ms = 750
             Ok(_) => panic!("configuration unexpectedly parsed successfully"),
             Err(error) => format!("{error:#}"),
         }
-    }
-
-    fn with_lexical_threshold(value: &str) -> String {
-        VALID_CONFIG.replace(
-            "resume_rewind_seconds = 120",
-            &format!("resume_rewind_seconds = 120\nlexical_no_speech_threshold = {value}"),
-        )
     }
 
     fn test_directory(label: &str) -> PathBuf {

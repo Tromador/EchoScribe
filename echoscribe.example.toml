@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 [discord]
 token = "replace-with-discord-bot-token"
@@ -16,18 +16,19 @@ diagnostic_wav = false
 file = "participants.toml"
 
 [transcription]
-model = "large-v3"
-language = "en"
+model = "nvidia/parakeet-tdt-0.6b-v3"
 device = "cuda"
-compute_type = "float16"
+decoding_strategy = "malsd_batch"
 beam_size = 5
 vocabulary_file = "vocabulary.txt"
 resume_rewind_seconds = 120
-# Tuned to retain useful short speech while rejecting speech-like noise.
-lexical_no_speech_threshold = 0.60
+# Native GPU phrase boosting; alpha = 0 disables boosting.
+context_score = 1.0
+depth_scaling = 2.0
+boosting_tree_alpha = 1.0
 
 [segmentation]
-# Qualify complete work-item ranges with bundled Silero VAD before Whisper.
+# Qualify complete work-item ranges with standalone Silero VAD before Parakeet.
 vad_enabled = false
 # Provisional until tuned against representative recordings.
 merge_gap_ms = 750

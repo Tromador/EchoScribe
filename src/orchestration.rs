@@ -934,7 +934,7 @@ mod tests {
         fs::write(
             &path,
             r#"
-version = 1
+version = 2
 
 [discord]
 token = "not-used-offline"
@@ -949,12 +949,14 @@ file = "not-read-offline.toml"
 
 [transcription]
 model = "test-model"
-language = "en"
 device = "cpu"
-compute_type = "int8"
+decoding_strategy = "malsd_batch"
 beam_size = 1
 vocabulary_file = "missing-vocabulary.txt"
 resume_rewind_seconds = 120
+context_score = 1.0
+depth_scaling = 2.0
+boosting_tree_alpha = 1.0
 
 [segmentation]
 vad_enabled = false
