@@ -69,7 +69,19 @@ struct FileTranscriptionConfig {
 #[serde(deny_unknown_fields)]
 struct FileSegmentationConfig {
     vad_enabled: bool,
+    #[serde(default = "default_vad_detectors")]
+    vad_detectors: Vec<String>,
+    #[serde(default = "default_vad_min_votes")]
+    vad_min_votes: usize,
     merge_gap_ms: u64,
+}
+
+fn default_vad_detectors() -> Vec<String> {
+    vec!["silero".to_owned()]
+}
+
+fn default_vad_min_votes() -> usize {
+    1
 }
 
 #[allow(dead_code)]
@@ -106,6 +118,8 @@ pub(crate) struct OfflineTranscriptionConfig {
     pub(crate) depth_scaling: f64,
     pub(crate) boosting_tree_alpha: f64,
     pub(crate) vad_enabled: bool,
+    pub(crate) vad_detectors: Vec<String>,
+    pub(crate) vad_min_votes: usize,
     pub(crate) hotwords: Vec<String>,
     pub(crate) vocabulary_warning: Option<String>,
 }
@@ -125,6 +139,7 @@ impl OfflineTranscriptionConfig {
             );
         }
         validate_transcription(&file.transcription)?;
+        validate_vad_policy(&file.segmentation)?;
 
         let vocabulary_path = resolve_path(path, file.transcription.vocabulary_file);
         let (hotwords, vocabulary_warning) = load_vocabulary(&vocabulary_path)?;
@@ -138,6 +153,8 @@ impl OfflineTranscriptionConfig {
             depth_scaling: file.transcription.depth_scaling,
             boosting_tree_alpha: file.transcription.boosting_tree_alpha,
             vad_enabled: file.segmentation.vad_enabled,
+            vad_detectors: file.segmentation.vad_detectors,
+            vad_min_votes: file.segmentation.vad_min_votes,
             hotwords,
             vocabulary_warning,
         })
@@ -149,6 +166,8 @@ impl OfflineTranscriptionConfig {
 /// stable as post-recording range generation is introduced.
 pub(crate) struct SegmentationConfig {
     pub(crate) vad_enabled: bool,
+    pub(crate) vad_detectors: Vec<String>,
+    pub(crate) vad_min_votes: usize,
     pub(crate) merge_gap_ms: u64,
 }
 
@@ -225,6 +244,7 @@ impl Config {
         }
 
         validate_transcription(&file.transcription)?;
+        validate_vad_policy(&file.segmentation)?;
         if file.participants.file.as_os_str().is_empty() {
             bail!("participants.file must not be empty");
         }
@@ -260,6 +280,8 @@ impl Config {
             },
             segmentation: SegmentationConfig {
                 vad_enabled: file.segmentation.vad_enabled,
+                vad_detectors: file.segmentation.vad_detectors,
+                vad_min_votes: file.segmentation.vad_min_votes,
                 merge_gap_ms: file.segmentation.merge_gap_ms,
             },
         })
@@ -320,6 +342,24 @@ fn load_vocabulary(path: &Path) -> Result<(Vec<String>, Option<String>)> {
 fn validate_nonempty(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         bail!("{field} must not be empty");
+    }
+    Ok(())
+}
+
+fn validate_vad_policy(config: &FileSegmentationConfig) -> Result<()> {
+    if config.vad_detectors.is_empty() {
+        bail!("segmentation.vad_detectors must not be empty");
+    }
+    for (index, detector) in config.vad_detectors.iter().enumerate() {
+        if !matches!(detector.as_str(), "silero" | "marblenet" | "firered") {
+            bail!("unknown segmentation.vad_detectors entry: {detector}");
+        }
+        if config.vad_detectors[..index].contains(detector) {
+            bail!("duplicate segmentation.vad_detectors entry: {detector}");
+        }
+    }
+    if config.vad_min_votes == 0 || config.vad_min_votes > config.vad_detectors.len() {
+        bail!("segmentation.vad_min_votes must be between one and the detector count");
     }
     Ok(())
 }
@@ -419,6 +459,8 @@ merge_gap_ms = 750
         assert_eq!(config.transcription.depth_scaling, 2.0);
         assert_eq!(config.transcription.boosting_tree_alpha, 1.0);
         assert!(!config.segmentation.vad_enabled);
+        assert_eq!(config.segmentation.vad_detectors, ["silero"]);
+        assert_eq!(config.segmentation.vad_min_votes, 1);
         assert_eq!(config.segmentation.merge_gap_ms, 750);
 
         fs::remove_dir_all(directory).unwrap();
@@ -464,9 +506,57 @@ merge_gap_ms = 750
         assert_eq!(config.depth_scaling, 2.0);
         assert_eq!(config.boosting_tree_alpha, 1.0);
         assert!(config.vad_enabled);
+        assert_eq!(config.vad_detectors, ["silero"]);
+        assert_eq!(config.vad_min_votes, 1);
         assert_eq!(config.hotwords, ["Emperor Coaltongue", "Dragon Lance"]);
         assert_eq!(config.vocabulary_warning, None);
         assert!(!directory.join("participants.toml").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn configured_vad_policy_is_loaded_and_validated() {
+        let directory = test_directory("vad-policy");
+        write_participants(&directory, "version = 1\n");
+        let config_path = directory.join("echoscribe.toml");
+        let config_text = VALID_CONFIG.replace(
+            "vad_enabled = false",
+            "vad_enabled = true\nvad_detectors = [\"silero\", \"marblenet\", \"firered\"]\nvad_min_votes = 2",
+        );
+        fs::write(&config_path, &config_text).unwrap();
+
+        let live = Config::from_toml(&config_text, &config_path).unwrap();
+        let offline = OfflineTranscriptionConfig::load(&config_path).unwrap();
+        assert_eq!(
+            live.segmentation.vad_detectors,
+            ["silero", "marblenet", "firered"]
+        );
+        assert_eq!(live.segmentation.vad_min_votes, 2);
+        assert_eq!(offline.vad_detectors, live.segmentation.vad_detectors);
+        assert_eq!(offline.vad_min_votes, 2);
+
+        for options in [
+            "vad_detectors = []",
+            "vad_detectors = [\"unknown\"]",
+            "vad_detectors = [\"silero\", \"silero\"]",
+            "vad_min_votes = 0",
+            "vad_min_votes = 2",
+            "vad_min_votes = true",
+        ] {
+            let invalid = VALID_CONFIG.replace(
+                "vad_enabled = false",
+                &format!("vad_enabled = false\n{options}"),
+            );
+            fs::write(&config_path, &invalid).unwrap();
+            assert!(
+                Config::from_toml(&invalid, &config_path).is_err(),
+                "{options}"
+            );
+            assert!(
+                OfflineTranscriptionConfig::load(&config_path).is_err(),
+                "{options}"
+            );
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 

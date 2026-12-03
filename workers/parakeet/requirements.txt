@@ -4,6 +4,10 @@ torch==2.15.0+cu134
 torchaudio==2.11.1
 nemo-toolkit[asr]==3.0.0
 silero-vad==6.3
+fireredvad==0.0.2
+kaldi-native-fbank==1.23.3
+kaldiio==2.18.1
+textgrid==1.6.1
 soundfile==0.14.0
 huggingface-hub==2.5.0
 omegaconf==2.3.0

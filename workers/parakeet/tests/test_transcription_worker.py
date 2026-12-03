@@ -9,7 +9,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "transcription_worker.py"
+WORKER_DIRECTORY = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(WORKER_DIRECTORY))
+MODULE_PATH = WORKER_DIRECTORY / "transcription_worker.py"
 SPEC = importlib.util.spec_from_file_location(
     "transcription_worker", MODULE_PATH
 )
@@ -74,7 +76,7 @@ class TranscriptionWorkerTests(unittest.TestCase):
             make_args(self),
             model_factory=model_factory,
             range_extractor=range_extractor,
-            vad_factory=lambda: self.fail(
+            vad_factory=lambda unused: self.fail(
                 "disabled VAD must not analyse a range"
             ),
         )
@@ -322,7 +324,7 @@ class TranscriptionWorkerTests(unittest.TestCase):
         )
         audio = object()
         with mock.patch.dict(sys.modules, {"silero_vad": silero}):
-            analyse = worker.default_vad_factory()
+            analyse = worker.default_vad_factory(make_args(self))
             self.assertTrue(analyse(audio))
             self.assertFalse(analyse(audio))
         load.assert_called_once_with()
@@ -349,7 +351,7 @@ class TranscriptionWorkerTests(unittest.TestCase):
                 args,
                 model_factory=lambda unused: model,
                 range_extractor=lambda *unused: object(),
-                vad_factory=lambda: fail_vad,
+                vad_factory=lambda unused: fail_vad,
             )
 
         self.assertEqual(model.calls, [])
@@ -466,6 +468,29 @@ class TranscriptionWorkerTests(unittest.TestCase):
                 self.assertIsNone(cleared[field].boosting_tree.key_phrases_list)
                 self.assertEqual(cleared[field].boosting_tree_alpha, 0.0)
 
+    def test_vad_policy_arguments(self):
+        args = worker.parse_args(command_line(self))
+        self.assertEqual(args.vad_detectors, ["silero"])
+        self.assertEqual(args.vad_min_votes, 1)
+        options = [
+            "--vad-detector", "silero",
+            "--vad-detector", "marblenet",
+            "--vad-detector", "firered",
+            "--vad-min-votes", "2",
+        ]
+        args = worker.parse_args(command_line(self) + options)
+        self.assertEqual(args.vad_detectors, ["silero", "marblenet", "firered"])
+        self.assertEqual(args.vad_min_votes, 2)
+
+        for extra in (
+            ["--vad-detector", "unknown"],
+            ["--vad-detector", "silero", "--vad-detector", "silero"],
+            ["--vad-min-votes", "2"],
+        ):
+            with self.subTest(extra=extra), mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit):
+                    worker.parse_args(command_line(self) + extra)
+
     def test_invalid_boost_arguments_are_rejected(self):
         for flag in ("--context-score", "--depth-scaling", "--boosting-tree-alpha"):
             for value in ("-0.01", "nan", "inf", "-inf"):
@@ -492,7 +517,7 @@ class TranscriptionWorkerTests(unittest.TestCase):
             range_extractor=lambda *unused: audio,
             vad_factory=vad_factory,
         )
-        vad_factory.assert_called_once_with()
+        vad_factory.assert_called_once_with(args)
         analyser.assert_called_once_with(audio)
         results = [
             json.loads(line)
@@ -523,7 +548,7 @@ class TranscriptionWorkerTests(unittest.TestCase):
             make_args(self),
             model_factory=lambda args: FakeModel([["Welcome"]]),
             range_extractor=range_extractor,
-            vad_factory=lambda: self.fail(
+            vad_factory=lambda unused: self.fail(
                 "disabled VAD must not analyse a range"
             ),
         )
@@ -613,6 +638,8 @@ def make_args(test):
         decoding_strategy="malsd_batch",
         beam_size=5,
         vad_enabled=False,
+        vad_detectors=["silero"],
+        vad_min_votes=1,
         context_score=1.0,
         depth_scaling=2.0,
         boosting_tree_alpha=1.0,

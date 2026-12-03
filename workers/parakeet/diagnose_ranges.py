@@ -95,6 +95,13 @@ def load_diagnostic_config(path):
     ):
         raise ValueError("segmentation.vad_enabled must be a Boolean")
     settings["vad_enabled"] = segmentation["vad_enabled"]
+    detectors = segmentation.get("vad_detectors", ["silero"])
+    min_votes = segmentation.get("vad_min_votes", 1)
+    if not isinstance(detectors, list):
+        raise ValueError("segmentation.vad_detectors must be a list")
+    production_worker.validate_policy(detectors, min_votes)
+    settings["vad_detectors"] = detectors
+    settings["vad_min_votes"] = min_votes
 
     vocabulary_value = transcription.get("vocabulary_file")
     if not isinstance(vocabulary_value, str) or not vocabulary_value:
@@ -333,14 +340,15 @@ def run(
     sources = [resolve_source(session_directory, item) for item in selected]
     model_args = SimpleNamespace(**settings)
     model = model_factory(model_args)
-    analyse = vad_factory() if model_args.vad_enabled else None
+    admission = vad_factory(model_args) if model_args.vad_enabled else None
     evidence = []
 
     for item, source in zip(selected, sources, strict=True):
         audio = range_extractor(
             source, item["source_start_ms"], item["source_end_ms"]
         )
-        admitted = analyse(audio) if analyse is not None else None
+        votes = admission.votes(audio) if admission is not None else None
+        admitted = admission.admits(votes) if votes is not None else None
         record = {
             "work_item": work_item_metadata(item),
             "model": {
@@ -353,6 +361,9 @@ def run(
             "vocabulary": list(model_args.hotword),
             "acoustics": acoustic_measurements(audio, ASR_SAMPLE_RATE),
             "vad_enabled": model_args.vad_enabled,
+            "vad_detectors": model_args.vad_detectors,
+            "vad_min_votes": model_args.vad_min_votes,
+            "vad_votes": votes,
             "vad_admitted": admitted,
             "decodes": {},
         }

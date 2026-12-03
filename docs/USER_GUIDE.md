@@ -86,7 +86,8 @@ python -m pip install -r requirements.txt
 ```
 
 The requirements select PyTorch 2.15.0 with CUDA 13.4, TorchAudio 2.11.1,
-NeMo 3.0.0, standalone Silero VAD, SoundFile and the Hugging Face Hub client.
+NeMo 3.0.0, standalone Silero VAD, FireRedVAD 0.0.2 and its audio-feature
+dependencies, SoundFile and the Hugging Face Hub client. MarbleNet uses NeMo.
 A compatible NVIDIA driver is required. Native Windows installation is not
 currently qualified. CPU operation is not part of the qualified GPU setup.
 
@@ -207,7 +208,9 @@ depth_scaling = 2.0
 boosting_tree_alpha = 1.0
 
 [segmentation]
-vad_enabled = false
+vad_enabled = true
+vad_detectors = ["silero", "marblenet", "firered"]
+vad_min_votes = 2
 merge_gap_ms = 750
 ```
 
@@ -231,7 +234,9 @@ Unknown or misspelt fields are rejected instead of being silently ignored.
 | `transcription.context_score` | Score per phrase-tree transition. |
 | `transcription.depth_scaling` | Scaling factor for phrase-tree depth. |
 | `transcription.boosting_tree_alpha` | Phrase-tree weight; zero disables boosting. |
-| `segmentation.vad_enabled` | When true, standalone Silero gates complete work-item ranges before Parakeet. When false, every work item is decoded. |
+| `segmentation.vad_enabled` | When true, the configured VAD policy gates complete work-item ranges before Parakeet. When false, every work item is decoded. |
+| `segmentation.vad_detectors` | Nonempty list of distinct detector names: `silero`, `marblenet`, `firered`. Defaults to `["silero"]` if omitted. |
+| `segmentation.vad_min_votes` | Minimum number of positive detector votes required for admission, from 1 to the number of selected detectors. Defaults to 1 if omitted. |
 | `segmentation.merge_gap_ms` | Playout gaps no larger than this are merged for the same user. Must be greater than zero. |
 
 `output_directory`, the participant file, and the vocabulary file are resolved
@@ -628,12 +633,18 @@ After a known worker failure which has moved to `awaiting_operator` or
 `transcription_failed`, use configured `continue` so the durable rewind and
 failure protocol is applied.
 
-When `segmentation.vad_enabled = true`, the worker checks each complete
-resampled range using standalone Silero. VAD does not trim the range.
-Silero-negative ranges skip Parakeet; other ranges are decoded once with
-the configured phrase boosting. With VAD disabled every range is decoded.
+When `segmentation.vad_enabled = true`, every selected detector checks each
+complete resampled range. A range is admitted if at least `vad_min_votes`
+detectors detect speech. VAD does not trim the range. Rejected ranges skip
+Parakeet; admitted ranges are decoded once with the configured phrase boosting.
+With VAD disabled every range is decoded and no VAD models are loaded.
 Rejected ranges and empty hypotheses receive normal complete JSONL results
 with empty text and no human-readable transcript line.
+
+For example, three detectors with a quorum of two use majority voting.
+A quorum of one admits on any positive vote; a quorum equal to the number
+of detectors requires unanimity. To use standalone Silero, select only
+`silero` and set `vad_min_votes = 1`.
 
 The worker prints aggregate VAD and decode counts on successful completion.
 VAD loading or inference failure stops the worker rather than silently
@@ -738,6 +749,7 @@ For each range, the helper prints acoustic measurements, the configured
 VAD admission decision (or null when disabled), and unboosted and boosted
 transcriptions of the same complete range. Both are decoded even if VAD
 rejects the range, to distinguish acoustic admission from decoder behaviour.
+The JSONL output includes the selected detectors, quorum and individual votes.
 
 `--output` is optional and must be outside the session directory. It is
 overwritten with one JSON object per requested work item. The repository-root
@@ -940,7 +952,7 @@ complete session, use `rebuild-transcript`.
 
 ### Expected speech is absent from the transcript
 
-An empty structured result may have been rejected by Silero or produced by
+An empty structured result may have been rejected by the configured VAD policy or produced by
 Parakeet. Identify the corresponding sequence in
 the session-declared work manifest and use the diagnostic replay helper in
 section 10.15. Do not edit the result or transcript files to force acceptance.
@@ -983,6 +995,14 @@ client. Other model formats in the repository are not needed.
 
 ```sh
 hf download nvidia/parakeet-tdt-0.6b-v3 parakeet-tdt-0.6b-v3.nemo
+```
+
+When enabled and selected, MarbleNet and FireRed additionally resolve their
+checkpoints from the Hub. They can be pre-downloaded with:
+
+```sh
+hf download nvidia/Frame_VAD_Multilingual_MarbleNet_v2.0 frame_vad_multilingual_marblenet_v2.0.nemo
+hf download FireRedTeam/FireRedVAD VAD/cmvn.ark VAD/model.pth.tar
 ```
 
 The normal cache is `~/.cache/huggingface/hub` unless overridden by Hugging

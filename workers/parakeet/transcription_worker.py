@@ -8,6 +8,8 @@ import os
 import sys
 from pathlib import Path
 
+from speech_admission import DETECTORS, build_admission, validate_policy
+
 
 LEGACY_WORK_ITEM_FORMAT = 1
 WORK_ITEM_FORMAT = 2
@@ -95,11 +97,20 @@ def parse_args(argv=None):
     )
     parser.add_argument("--beam-size", type=parse_positive_int, required=True)
     parser.add_argument("--vad-enabled", type=parse_bool, required=True)
+    parser.add_argument("--vad-detector", dest="vad_detectors", action="append", choices=DETECTORS)
+    parser.add_argument("--vad-min-votes", type=parse_positive_int, default=1)
     parser.add_argument("--context-score", type=parse_nonnegative_float, required=True)
     parser.add_argument("--depth-scaling", type=parse_nonnegative_float, required=True)
     parser.add_argument("--boosting-tree-alpha", type=parse_nonnegative_float, required=True)
     parser.add_argument("--hotword", action="append", default=[])
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.vad_detectors is None:
+        args.vad_detectors = ["silero"]
+    try:
+        validate_policy(args.vad_detectors, args.vad_min_votes)
+    except ValueError as error:
+        parser.error(str(error))
+    return args
 
 
 def load_manifest(path):
@@ -243,17 +254,8 @@ def default_model_factory(args):
     return model
 
 
-def default_vad_factory():
-    from silero_vad import get_speech_timestamps, load_silero_vad
-
-    model = load_silero_vad()
-
-    def analyse(audio):
-        return bool(get_speech_timestamps(
-            audio, model, sampling_rate=ASR_SAMPLE_RATE,
-        ))
-
-    return analyse
+def default_vad_factory(args):
+    return build_admission(args.vad_detectors, args.vad_min_votes, args.device)
 
 
 def extract_audio_range(source_path, start_ms, end_ms):
@@ -377,7 +379,7 @@ def process(
 
     session_directory = args.session.resolve()
     model = model_factory(args)
-    vad_analyser = vad_factory() if args.vad_enabled else None
+    vad_analyser = vad_factory(args) if args.vad_enabled else None
     vad_counts = {VAD_ACCEPTED: 0, NON_SPEECH_REJECTED: 0}
     decoded = 0
     empty = 0

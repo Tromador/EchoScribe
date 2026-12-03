@@ -280,7 +280,11 @@ impl WorkerProcess for SystemWorker {
             .arg(&invocation.settings.decoding_strategy)
             .arg("--beam-size")
             .arg(invocation.settings.beam_size.to_string())
-            .args(vad_worker_arguments(invocation.settings.vad_enabled))
+            .args(vad_worker_arguments(
+                invocation.settings.vad_enabled,
+                &invocation.settings.vad_detectors,
+                invocation.settings.vad_min_votes,
+            ))
             .args(boosting_worker_arguments(invocation.settings));
         append_hotword_arguments(&mut command, &invocation.settings.hotwords);
 
@@ -298,11 +302,18 @@ impl WorkerProcess for SystemWorker {
     }
 }
 
-fn vad_worker_arguments(enabled: bool) -> [OsString; 2] {
-    [
+fn vad_worker_arguments(enabled: bool, detectors: &[String], min_votes: usize) -> Vec<OsString> {
+    let mut arguments = vec![
         OsString::from("--vad-enabled"),
         OsString::from(enabled.to_string()),
-    ]
+        OsString::from("--vad-min-votes"),
+        OsString::from(min_votes.to_string()),
+    ];
+    for detector in detectors {
+        arguments.push(OsString::from("--vad-detector"));
+        arguments.push(OsString::from(detector));
+    }
+    arguments
 }
 
 fn boosting_worker_arguments(settings: &OfflineTranscriptionConfig) -> [OsString; 6] {
@@ -2162,14 +2173,25 @@ mod tests {
 
     #[test]
     fn worker_arguments_include_explicit_vad_setting() {
-        assert_eq!(
-            vad_worker_arguments(true),
-            [OsString::from("--vad-enabled"), OsString::from("true")]
-        );
-        assert_eq!(
-            vad_worker_arguments(false),
-            [OsString::from("--vad-enabled"), OsString::from("false")]
-        );
+        let detectors = ["silero", "marblenet", "firered"].map(String::from);
+        for enabled in [true, false] {
+            assert_eq!(
+                vad_worker_arguments(enabled, &detectors, 2),
+                [
+                    "--vad-enabled",
+                    if enabled { "true" } else { "false" },
+                    "--vad-min-votes",
+                    "2",
+                    "--vad-detector",
+                    "silero",
+                    "--vad-detector",
+                    "marblenet",
+                    "--vad-detector",
+                    "firered",
+                ]
+                .map(OsString::from)
+            );
+        }
     }
 
     #[test]

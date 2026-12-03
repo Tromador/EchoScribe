@@ -28,7 +28,9 @@ depth_scaling = 2.0
 boosting_tree_alpha = 1.0
 
 [segmentation]
-# Qualify complete work-item ranges with standalone Silero VAD before Parakeet.
-vad_enabled = false
+# Qualify complete work-item ranges before Parakeet.
+vad_enabled = true
+vad_detectors = ["silero", "marblenet", "firered"]
+vad_min_votes = 2
 # Provisional until tuned against representative recordings.
 merge_gap_ms = 750

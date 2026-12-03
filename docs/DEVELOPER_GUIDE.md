@@ -124,7 +124,7 @@ The Python worker owns only:
 
 - strict work-manifest parsing;
 - bounded source-range extraction with SoundFile and in-memory TorchAudio resampling;
-- optional standalone Silero acoustic admission;
+- optional whole-range acoustic admission through configurable VAD voting;
 - single-pass Parakeet decoding with native phrase boosting;
 - one Parakeet model instance;
 - sequential inference;
@@ -639,13 +639,18 @@ authority does not know about.
 Rust resolves `workers/parakeet/transcription_worker.py` from the
 compile-time Cargo root. It passes explicit paths, the next global sequence,
 model repository, device, decoding strategy, beam width, the validated
-`vad_enabled` Boolean, three phrase-boosting parameters and repeated
-`--hotword=phrase` arguments. Python does not parse the main TOML.
+`vad_enabled` Boolean, detector selection and minimum vote count, three
+phrase-boosting parameters and repeated `--hotword=phrase` arguments.
+Python does not parse the main TOML.
 
 The main configuration schema is version 2; participant and persistent
 recording/result formats are unchanged. The decoding strategy is
 `malsd_batch` or `greedy_batch`; beam width must be positive, and context
 score, depth scaling and boosting tree alpha must be finite and non-negative.
+VAD detector names must be unique members of `silero`, `marblenet`, and
+`firered`; the list must be nonempty and the vote count must be between
+one and the selected detector count. Missing detector and quorum settings
+default to Silero alone and one vote, respectively.
 
 `ECHOSCRIBE_PYTHON` selects the interpreter when it is non-empty. Otherwise
 Rust prefers the repository-root virtual environment and then the platform
@@ -661,8 +666,9 @@ without loading the model or VAD. For each remaining item it:
 1. resolves the source inside the session directory;
 2. reads only the requested mono 48 kHz range using SoundFile;
 3. resamples the bounded range to 16 kHz in memory using TorchAudio;
-4. if configured, checks the complete range using standalone Silero VAD;
-5. skips inference on a Silero-negative range, otherwise decodes the complete
+4. if configured, evaluates each selected VAD on the complete range;
+5. skips Parakeet if fewer than the configured minimum votes admit speech,
+   otherwise decodes the complete
    range once with the configured Parakeet decoder and native phrase tree;
 6. normalises the best hypothesis to one physical text line;
 7. appends and synchronises the JSONL result;
@@ -670,9 +676,21 @@ without loading the model or VAD. For each remaining item it:
    normalised text is non-empty.
 
 Both VAD rejection and an empty hypothesis commit a normal complete result
-with empty text. Silero acceptance does not trim the range. The VAD model is
-loaded once per invocation when enabled; load or inference errors propagate
-as worker failure. Aggregate VAD and decode counts are emitted on completion.
+with empty text. Admission does not trim the range. Each selected VAD model
+is loaded once per invocation when enabled; load or inference errors propagate
+as worker failure. Every selected detector is evaluated, even if the quorum
+has already been reached. Aggregate VAD and decode counts are emitted on
+completion.
+
+`workers/parakeet/speech_admission.py` owns the detector adapters and vote
+aggregation. Silero uses native timestamps and defaults. MarbleNet uses
+`nvidia/Frame_VAD_Multilingual_MarbleNet_v2.0` in FP32, with valid encoded
+20 ms frames, speech onset probability 0.5, exit probability 0.35,
+100 ms minimum silence and strictly greater than 250 ms speech duration.
+FireRed uses `FireRedTeam/FireRedVAD` and native timestamp post-processing,
+with signed 16-bit PCM input. A nonempty timestamp list is a positive vote.
+MarbleNet and FireRed use the configured transcription device; Silero
+uses its native CPU loading path. With VAD disabled no detector is loaded.
 
 The requested end is rounded from milliseconds to frames. Clamping to physical
 EOF is allowed only for the maximum 47-frame 48 kHz rounding discrepancy. A
@@ -730,8 +748,9 @@ It does not take the session operation lease or change session authority.
 
 The helper loads one model and compares unboosted and configured boosted
 decoding of each complete range, even when configured VAD rejects the range.
-It records the VAD admission decision (null when disabled), resampled
-acoustic measurements including 20 ms frame RMS, work-item provenance,
+It records the configured detectors, minimum vote count, individual votes
+and overall admission decision (votes and admission are null when disabled),
+resampled acoustic measurements including 20 ms frame RMS, work-item provenance,
 configured vocabulary and decoder settings, and text and elapsed decode
 time for both paths. Timings include first-use decoder overhead; they are not
 steady-state benchmarks.

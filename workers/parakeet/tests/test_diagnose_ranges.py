@@ -134,7 +134,10 @@ vad_enabled = true
         second_audio = [0.2] * 16000
         extract = mock.Mock(side_effect=[first_audio, second_audio])
         analyse = mock.Mock(side_effect=[False, True])
-        vad_factory = mock.Mock(return_value=analyse)
+        from speech_admission import SpeechAdmission
+
+        admission = SpeechAdmission({"silero": analyse}, 1)
+        vad_factory = mock.Mock(return_value=admission)
         decode = mock.Mock(side_effect=["one", "two", "three", "four"])
         with redirect_stdout(io.StringIO()):
             evidence = diagnose.run(
@@ -146,7 +149,7 @@ vad_enabled = true
         factory.assert_called_once()
         model_args = factory.call_args.args[0]
         self.assertEqual(model_args.hotword, ["Emperor Coaltongue", "Agent #7"])
-        vad_factory.assert_called_once_with()
+        vad_factory.assert_called_once_with(model_args)
         self.assertEqual(analyse.call_args_list, [
             mock.call(first_audio), mock.call(second_audio),
         ])
@@ -165,6 +168,8 @@ vad_enabled = true
         self.assertEqual([r["work_item"]["sequence"] for r in evidence], [2, 1])
         self.assertFalse(evidence[0]["vad_admitted"])
         self.assertTrue(evidence[1]["vad_admitted"])
+        self.assertEqual(evidence[0]["vad_votes"], {"silero": False})
+        self.assertEqual(evidence[1]["vad_votes"], {"silero": True})
         self.assertEqual(evidence[0]["decodes"]["unboosted"]["text"], "one")
         self.assertEqual(evidence[0]["decodes"]["boosted"]["text"], "two")
         self.assertEqual(evidence[0]["decodes"]["boosted"]["elapsed_seconds"], 0.25)
@@ -195,6 +200,34 @@ vad_enabled = true
         self.assertEqual(settings["depth_scaling"], 2.0)
         self.assertEqual(settings["boosting_tree_alpha"], 1.0)
         self.assertTrue(settings["vad_enabled"])
+        self.assertEqual(settings["vad_detectors"], ["silero"])
+        self.assertEqual(settings["vad_min_votes"], 1)
+
+    def test_configured_vad_policy(self):
+        original = self.config.read_text()
+        self.config.write_text(original.replace(
+            "vad_enabled = true",
+            'vad_enabled = true\nvad_detectors = ["silero", "marblenet", "firered"]\n'
+            "vad_min_votes = 2",
+        ))
+        settings = diagnose.load_diagnostic_config(self.config)
+        self.assertEqual(settings["vad_detectors"], ["silero", "marblenet", "firered"])
+        self.assertEqual(settings["vad_min_votes"], 2)
+
+        for options in (
+            'vad_detectors = ["unknown"]',
+            'vad_detectors = ["silero", "silero"]',
+            'vad_detectors = []',
+            'vad_detectors = "silero"',
+            "vad_min_votes = 2",
+            "vad_min_votes = true",
+        ):
+            with self.subTest(options=options):
+                self.config.write_text(original.replace(
+                    "vad_enabled = true", "vad_enabled = true\n" + options,
+                ))
+                with self.assertRaises(ValueError):
+                    diagnose.load_diagnostic_config(self.config)
 
     def test_invalid_config_is_rejected(self):
         original = self.config.read_text()
