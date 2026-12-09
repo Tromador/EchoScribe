@@ -30,11 +30,17 @@ use crate::{
     identity::{POST_DISCONNECT_GRACE_NANOS, UserIdentity},
     operation_lease::SessionOperationLease,
     participants::ParticipantContext,
-    playout, recover,
+    playout,
+    reconstruction::{
+        ArrivalClock, ReconstructionSettings, Reconstructor, describe_track, flac_sinks,
+        reconstruct_session, scan_attribution,
+    },
+    recover,
     session::{
         EVENT_FORMAT_VERSION, LEGACY_EVENT_FORMAT_VERSION, SessionEvent, SessionFiles, SessionStore,
     },
     track_manifest::{TrackDescription, TrackManifest, TrackState},
+    verify_tracks,
 };
 
 const BITS_PER_SAMPLE: u32 = 16;
@@ -60,8 +66,35 @@ pub(crate) fn run(session_directory: &Path, requested_users: &[u64]) -> Result<(
             session_directory.display()
         )
     })?;
+    if session.record().packet_reconstruction_pending() {
+        bail!(
+            "an interrupted packet reconstruction has not published; run reconstruct again \
+             before any other recovery"
+        );
+    }
     let attempted_at = unix_millis_now()?;
     session.prepare_recording_recovery(attempted_at)?;
+    if session.record().uses_packet_reconstruction() {
+        if session.record().files.journal_cutoff.is_none()
+            && session
+                .record()
+                .failures
+                .iter()
+                .any(|f| f.kind == "recording_interrupted")
+        {
+            let cutoff = crate::reconstruction::interrupted_cutoff(
+                &session_directory,
+                &session.record().files,
+            )?;
+            session.publish_journal_cutoff(cutoff)?;
+        }
+        return recover_packet_tracks(
+            &session_directory,
+            &mut session,
+            requested_users,
+            attempted_at,
+        );
+    }
 
     let mut manifest = match recovery_manifest(&session_directory, &session) {
         Ok(manifest) => manifest,
@@ -347,9 +380,31 @@ fn publish_recovered_tracks(
     manifest: &mut TrackManifest,
     recovered: Vec<RecoveredTrack>,
 ) -> Result<()> {
+    publish_track_files(session_directory, &recovered)?;
+
+    for track in recovered {
+        let description = manifest
+            .tracks
+            .iter_mut()
+            .find(|description| description.discord_user_id == track.user_id.to_string())
+            .expect("selected recovery user was validated against the manifest");
+        description.path = format!("{TRACK_DIRECTORY_NAME}/user-{}.flac", track.user_id);
+        description.state = TrackState::Complete;
+        description.length_samples = track.length_samples;
+        description.source_ssrcs.clone_from(&track.source_ssrcs);
+        description.abandonment_reason = None;
+        description.last_contiguous_sample = None;
+    }
+    manifest.write(session_directory)?;
+    Ok(())
+}
+
+/// Move verified temporary tracks through the normal `.part` -> `.flac`
+/// lifecycle, synchronising the directory at each step.
+fn publish_track_files(session_directory: &Path, recovered: &[RecoveredTrack]) -> Result<()> {
     let track_directory = session_directory.join(TRACK_DIRECTORY_NAME);
 
-    for track in &recovered {
+    for track in recovered {
         let part_path = track_directory.join(format!("user-{}.flac.part", track.user_id));
         let final_path = track_directory.join(format!("user-{}.flac", track.user_id));
 
@@ -387,22 +442,281 @@ fn publish_recovered_tracks(
             });
         }
     }
+    Ok(())
+}
 
-    for track in recovered {
+/// Packet-authoritative recovery: rebuild the selected users' tracks with the
+/// shared packet reconstruction, using the timing treatment recorded by the
+/// existing manifest, and publish matching activity and provenance.
+fn recover_packet_tracks(
+    session_directory: &Path,
+    session: &mut SessionStore,
+    requested_users: &[u64],
+    attempted_at: u64,
+) -> Result<()> {
+    let record = session.record().clone();
+    let prepared = (|| -> Result<_> {
+        let manifest_path = session_directory.join(&record.files.tracks.path);
+        let existing = match TrackManifest::read(&manifest_path) {
+            Ok(manifest) => {
+                if manifest.session_id != record.session_id
+                    || manifest.format != record.files.tracks.format
+                {
+                    bail!("track manifest does not match session.json identity or format");
+                }
+                Some(manifest)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to read track manifest {}", manifest_path.display())
+                });
+            }
+        };
+        let clock = match existing
+            .as_ref()
+            .and_then(|manifest| manifest.reconstruction.as_ref())
+        {
+            Some(provenance) => ArrivalClock::new(
+                provenance.arrival_clock_numerator,
+                provenance.arrival_clock_denominator,
+            )?,
+            None if record.files.packets.format == crate::journal::LEGACY_FORMAT_VERSION => bail!(
+                "missing historical timing provenance; run reconstruct with an explicit arrival scale"
+            ),
+            None => ArrivalClock::UNITY,
+        };
+        let participants =
+            ParticipantContext::load(&session_directory.join(&record.files.participants.path))?;
+        if participants.format_version() != record.files.participants.format {
+            bail!("participant snapshot format does not match session.json");
+        }
+        let scan = scan_attribution(session_directory, &record.files, clock)?;
+        if let Some(previous) = existing.as_ref().and_then(|m| m.reconstruction.as_ref()) {
+            if previous.algorithm != crate::reconstruction::ALGORITHM_VERSION {
+                bail!("run reconstruct to upgrade all tracks to the current ordering algorithm");
+            }
+            if scan.provenance.packet_records < previous.packet_records {
+                bail!("packet journal contains fewer records than the published reconstruction");
+            }
+        }
+        if let Some(unattributed) = scan.unattributed_description() {
+            bail!("packets have no positive Discord user attribution: {unattributed}");
+        }
+        // Discover every attributable speaker from the journals; the derived
+        // manifest is not evidence that it lists them all.
+        let mut tracks = existing
+            .map(|manifest| manifest.tracks)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|track| (track.user_id(), track))
+            .collect::<HashMap<_, _>>();
+        for track in &scan.tracks {
+            tracks.entry(track.discord_user_id).or_insert_with(|| {
+                let mut description = describe_track(
+                    track,
+                    &participants,
+                    Some("missing_track_manifest_entry".to_owned()),
+                );
+                description.reconstruction = None;
+                description.length_samples = 0;
+                description.last_contiguous_sample = Some(0);
+                description
+            });
+        }
+        let selection = TrackManifest::new_with_format(
+            record.files.tracks.format,
+            record.session_id.clone(),
+            tracks.values().cloned().collect(),
+        );
+        Ok((clock, participants, selection))
+    })();
+    let (clock, participants, selection) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let message =
+                format!("routine track recovery cannot discover authoritative tracks: {error:#}");
+            session.record_failure(unix_millis_now()?, "track_recovery", &message)?;
+            return Err(anyhow!(message));
+        }
+    };
+
+    let evidence = RecoveryEvidence::from_session(session)?;
+    let rebuild_all = record
+        .failures
+        .iter()
+        .any(|failure| requires_all_track_recovery(failure, record.files.playout.format));
+    let mut required_rebuilds = evidence
+        .started_users
+        .difference(&evidence.completed_users)
+        .copied()
+        .collect::<HashSet<_>>();
+    if rebuild_all {
+        required_rebuilds.extend(
+            selection
+                .tracks
+                .iter()
+                .map(TrackDescription::user_id)
+                .filter(|user_id| !evidence.completed_users.contains(user_id)),
+        );
+    }
+    let targets = select_targets_with_required(&selection, requested_users, &required_rebuilds)?;
+    session.record_checkpoints(
+        attempted_at,
+        targets
+            .iter()
+            .map(|user_id| format!("{RECOVERY_STARTED_PREFIX}{user_id}")),
+    )?;
+
+    let published = rebuild_packet_tracks(
+        session_directory,
+        &record,
+        clock,
+        &participants,
+        selection,
+        &targets,
+    );
+    if let Err(error) = published {
+        let message = format!(
+            "routine track recovery for Discord users {} failed: {error:#}",
+            display_user_ids(&targets)
+        );
+        if let Err(record_error) =
+            session.record_failure(unix_millis_now()?, "track_recovery", &message)
+        {
+            return Err(anyhow!(
+                "{message}; additionally failed to record that recovery failure: {record_error}"
+            ));
+        }
+        return Err(anyhow!(message));
+    }
+    if let Err(error) = session.record_checkpoints(
+        unix_millis_now()?,
+        targets
+            .iter()
+            .map(|user_id| format!("{RECOVERY_COMPLETED_PREFIX}{user_id}")),
+    ) {
+        let message = format!(
+            "recovered routine tracks for Discord users {}, but failed to record the durable recovery result: {error}",
+            display_user_ids(&targets)
+        );
+        let _ = session.record_failure(unix_millis_now()?, "track_recovery", &message);
+        return Err(anyhow!(message));
+    }
+    println!(
+        "Recovered routine FLAC tracks for Discord users {} from the packet journal. \
+         Session remains awaiting operator action.",
+        display_user_ids(&targets)
+    );
+    Ok(())
+}
+
+fn rebuild_packet_tracks(
+    session_directory: &Path,
+    record: &crate::session::SessionRecord,
+    clock: ArrivalClock,
+    participants: &ParticipantContext,
+    mut manifest: TrackManifest,
+    targets: &[u64],
+) -> Result<()> {
+    let track_directory = session_directory.join(TRACK_DIRECTORY_NAME);
+    fs::create_dir_all(&track_directory)?;
+    let temporary_paths = targets
+        .iter()
+        .map(|user_id| track_directory.join(format!("user-{user_id}.flac.part.recovering")))
+        .collect::<Vec<_>>();
+    if let Some(stale) = temporary_paths.iter().find(|path| path.exists()) {
+        bail!(
+            "stale recovery output exists at {}; inspect or remove it before retrying",
+            stale.display()
+        );
+    }
+    let mut temporary = TemporaryTracks(temporary_paths);
+    let target_set = targets.iter().copied().collect::<HashSet<_>>();
+    let sink_directory = track_directory.clone();
+    let outcome = reconstruct_session(
+        session_directory,
+        &record.files,
+        Reconstructor::new(
+            ReconstructionSettings {
+                clock,
+                packet_journal_format: record.files.packets.format,
+            },
+            Some(flac_sinks(move |user| {
+                target_set
+                    .contains(&user)
+                    .then(|| sink_directory.join(format!("user-{user}.flac.part.recovering")))
+            })),
+        ),
+    )?;
+    if let Some(unattributed) = outcome.unattributed_description() {
+        bail!("packets have no positive Discord user attribution: {unattributed}");
+    }
+
+    let mut recovered = Vec::new();
+    for user_id in targets {
+        let track = outcome
+            .tracks
+            .iter()
+            .find(|track| track.discord_user_id == *user_id)
+            .ok_or_else(|| {
+                anyhow!("packet journal contains no attributed audio for Discord user {user_id}")
+            })?;
+        if let Some(failure) = &track.failure {
+            bail!("Discord user {user_id}: {failure}");
+        }
+        if track.no_decodable_audio() {
+            *manifest
+                .tracks
+                .iter_mut()
+                .find(|d| d.user_id() == *user_id)
+                .unwrap() = describe_track(track, participants, None);
+            continue;
+        }
+        if !track.written {
+            bail!("Discord user {user_id}: no track was written");
+        }
+        let path = track_directory.join(format!("user-{user_id}.flac.part.recovering"));
+        verify_tracks::verify_track_file(&path, track.length_samples)?;
+        recovered.push(RecoveredTrack {
+            user_id: *user_id,
+            temporary_path: path,
+            length_samples: track.length_samples,
+            source_ssrcs: track.source_ssrcs.clone(),
+        });
         let description = manifest
             .tracks
             .iter_mut()
-            .find(|description| description.discord_user_id == track.user_id.to_string())
-            .expect("selected recovery user was validated against the manifest");
-        description.path = format!("{TRACK_DIRECTORY_NAME}/user-{}.flac", track.user_id);
-        description.state = TrackState::Complete;
-        description.length_samples = track.length_samples;
-        description.source_ssrcs.clone_from(&track.source_ssrcs);
-        description.abandonment_reason = None;
-        description.last_contiguous_sample = None;
+            .find(|description| description.user_id() == *user_id)
+            .expect("targets were selected from the manifest");
+        *description = describe_track(track, participants, None);
     }
+    publish_track_files(session_directory, &recovered)?;
+    for track in &manifest.tracks {
+        if track.state == TrackState::NoDecodableAudio && targets.contains(&track.user_id()) {
+            crate::reconstruction::remove_no_audio_files(&track_directory, track.user_id())?;
+        }
+    }
+    // The published files are no longer temporary.
+    temporary.0.clear();
+    let manifest = TrackManifest::new_packet_reconstructed(
+        record.session_id.clone(),
+        outcome.provenance,
+        manifest.tracks,
+    );
     manifest.write(session_directory)?;
     Ok(())
+}
+
+/// Removes temporary recovery output unless publication consumed it.
+struct TemporaryTracks(Vec<PathBuf>);
+
+impl Drop for TemporaryTracks {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn sync_track_directory(directory: &Path) -> io::Result<()> {
@@ -1011,6 +1325,111 @@ mod tests {
     };
 
     #[test]
+    fn interrupted_packet_capture_publishes_only_its_durable_prefix() {
+        use crate::reconstruction::tests::{opus_frames, packet};
+        for dangling_event in [false, true] {
+            let dir = test_directory("durable-packet-prefix");
+            SessionStore::create(
+                &dir,
+                NewSession {
+                    session_id: "interrupted",
+                    started_at_unix_millis: 1_000,
+                    configuration_version: 1,
+                    guild_id: "123",
+                    channel_id: "456",
+                    participants: &ParticipantContext::empty_for_test(),
+                },
+            )
+            .unwrap();
+            let mut events = Vec::new();
+            for (ssrc, owner) in [(100, "11"), (200, "22")] {
+                write_event(
+                    &mut events,
+                    &SessionEvent::speaker_mapping(1, ssrc, Some(owner.into()), 1),
+                )
+                .unwrap();
+            }
+            events.extend_from_slice(br#"{"format":"#);
+            fs::write(dir.join(EVENT_JOURNAL_FILE_NAME), &events).unwrap();
+
+            let frames = opus_frames(2);
+            let mut packets = Vec::new();
+            journal::write_file_header(&mut packets).unwrap();
+            for record in [
+                packet(100, 1, 0, 100, &frames[0], Some(2)),
+                packet(200, 1, 0, 110, &[], Some(2)),
+            ] {
+                journal::write_record(&mut packets, &record).unwrap();
+            }
+            let end = packets.len() as u64;
+            let position = if dangling_event { 3 } else { 2 };
+            journal::write_record(
+                &mut packets,
+                &packet(100, 2, 960, 120, &frames[1], Some(position)),
+            )
+            .unwrap();
+            if !dangling_event {
+                packets.pop();
+            }
+            fs::write(dir.join(PACKET_JOURNAL_FILE_NAME), &packets).unwrap();
+
+            if dangling_event {
+                let tracks = dir.join(TRACK_DIRECTORY_NAME);
+                fs::create_dir_all(&tracks).unwrap();
+                let stale = tracks.join("user-11.flac.part.recovering");
+                fs::write(&stale, b"existing recovery output").unwrap();
+                assert!(
+                    run(&dir, &[])
+                        .unwrap_err()
+                        .to_string()
+                        .contains("stale recovery output")
+                );
+                assert_eq!(fs::read(&stale).unwrap(), b"existing recovery output");
+                fs::remove_file(stale).unwrap();
+            }
+            run(&dir, &[]).unwrap();
+            crate::continuation::run(&dir).unwrap();
+            let session = SessionStore::load(&dir).unwrap();
+            assert_eq!(session.record().state, WorkflowState::ReadyForTranscription);
+            let cutoff = session.record().files.journal_cutoff.unwrap();
+            assert_eq!((cutoff.packet_bytes, cutoff.events), (end, 2));
+            let manifest =
+                crate::transcription::validate_session_artifacts(&dir, session.record()).unwrap();
+            assert_eq!(manifest.reconstruction.unwrap().packet_records, 2);
+            assert_eq!(
+                manifest.tracks[0].reconstruction.as_ref().unwrap().segments,
+                [[4800, 5760]]
+            );
+            assert_eq!(manifest.tracks[1].state, TrackState::NoDecodableAudio);
+            assert_eq!(
+                manifest.tracks[1]
+                    .reconstruction
+                    .as_ref()
+                    .unwrap()
+                    .invalid_packets,
+                1
+            );
+            assert!(!dir.join("tracks/user-22.flac").exists());
+            assert!(!dir.join(PLAYOUT_JOURNAL_FILE_NAME).exists());
+            let lease = SessionOperationLease::acquire(&dir).unwrap();
+            crate::work_items::run_with_lease(&dir, 750, 20_000, &lease).unwrap();
+            let items =
+                fs::read_to_string(dir.join(crate::artifacts::WORK_ITEM_MANIFEST_PATH)).unwrap();
+            assert_eq!(items.lines().count(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&items).unwrap()["discord_user_id"],
+                "11"
+            );
+            assert_eq!(
+                fs::read(dir.join(PACKET_JOURNAL_FILE_NAME)).unwrap(),
+                packets
+            );
+            assert_eq!(fs::read(dir.join(EVENT_JOURNAL_FILE_NAME)).unwrap(), events);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn interrupted_recording_recovers_without_a_track_manifest() {
         let directory = fixture("interrupted-no-manifest", &[(11, 100), (22, 200)]);
         let session_path = directory.join("session.json");
@@ -1615,7 +2034,7 @@ mod tests {
         let directory = test_directory(label);
         fs::create_dir(directory.join(TRACK_DIRECTORY_NAME)).unwrap();
         let participants = ParticipantContext::empty_for_test();
-        let mut session = SessionStore::create(
+        SessionStore::create(
             &directory,
             NewSession {
                 session_id: directory.file_name().unwrap().to_str().unwrap(),
@@ -1627,6 +2046,9 @@ mod tests {
             },
         )
         .unwrap();
+        // These tests exercise the historical playout-derived recovery path.
+        crate::session::make_legacy_recording_for_test(&directory);
+        let mut session = SessionStore::load(&directory).unwrap();
         session
             .transition(WorkflowState::RecordedIncomplete, 2_000)
             .unwrap();
@@ -1635,7 +2057,7 @@ mod tests {
             .unwrap();
 
         let mut packet_bytes = Vec::new();
-        journal::write_file_header(&mut packet_bytes).unwrap();
+        journal::write_legacy_file_header(&mut packet_bytes).unwrap();
         fs::write(directory.join(PACKET_JOURNAL_FILE_NAME), packet_bytes).unwrap();
 
         let mut playout_bytes = Vec::new();
@@ -1694,6 +2116,7 @@ mod tests {
             "player".to_owned(),
             None,
             match state {
+                TrackState::NoDecodableAudio => String::new(),
                 TrackState::Complete => format!("tracks/user-{user_id}.flac"),
                 TrackState::Incomplete => format!("tracks/user-{user_id}.flac.part"),
             },

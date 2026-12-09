@@ -641,7 +641,7 @@ mod tests {
         )
         .unwrap();
         let participants = ParticipantContext::load(&participant_source).unwrap();
-        let mut session = SessionStore::create(
+        SessionStore::create(
             &directory,
             NewSession {
                 session_id: "session-retranscription",
@@ -653,6 +653,9 @@ mod tests {
             },
         )
         .unwrap();
+        // Historical playout-derived corpus shape.
+        crate::session::make_legacy_recording_for_test(&directory);
+        let mut session = SessionStore::load(&directory).unwrap();
         session
             .transition(WorkflowState::RecordedClean, 2_000)
             .unwrap();
@@ -661,7 +664,7 @@ mod tests {
             .unwrap();
 
         let mut packets = File::create(directory.join(PACKET_JOURNAL_FILE_NAME)).unwrap();
-        journal::write_file_header(&mut packets).unwrap();
+        journal::write_legacy_file_header(&mut packets).unwrap();
         packets.sync_all().unwrap();
         let mut playout_file = File::create(directory.join(PLAYOUT_JOURNAL_FILE_NAME)).unwrap();
         playout::write_file_header(&mut playout_file).unwrap();

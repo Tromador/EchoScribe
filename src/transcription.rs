@@ -1112,7 +1112,9 @@ fn select_resume_plan(
 }
 
 fn latest_resume_checkpoint(record: &SessionRecord) -> Result<Option<ResumeCheckpoint>> {
-    for checkpoint in record.checkpoints.iter().rev() {
+    // A packet reconstruction replaced the work items an earlier resume
+    // referred to; only the current epoch describes the current results.
+    for checkpoint in record.current_epoch_checkpoints().iter().rev() {
         if let Some(value) = checkpoint.stage.strip_prefix(RESUME_PREPARED_PREFIX) {
             return Ok(Some(ResumeCheckpoint::Prepared(parse_resume_sequence(
                 value,
@@ -1234,7 +1236,7 @@ fn validate_entry_state(record: &SessionRecord) -> Result<()> {
     Ok(())
 }
 
-fn validate_session_artifacts(
+pub(crate) fn validate_session_artifacts(
     session_directory: &Path,
     record: &SessionRecord,
 ) -> Result<TrackManifest> {
@@ -1248,6 +1250,9 @@ fn validate_session_artifacts(
         ),
         ("track manifest", record.files.tracks.path.as_str()),
     ] {
+        if name == "playout journal" && record.uses_packet_reconstruction() {
+            continue;
+        }
         let path = session_directory.join(relative_path);
         if !path
             .metadata()
@@ -1288,6 +1293,9 @@ fn validate_session_artifacts(
     }
     let mut incomplete = Vec::new();
     for track in &tracks.tracks {
+        if track.state == TrackState::NoDecodableAudio {
+            continue;
+        }
         if track.state != TrackState::Complete {
             incomplete.push(track.discord_user_id.clone());
             continue;
@@ -3705,7 +3713,7 @@ mod tests {
         fs::create_dir(directory.join(TRACK_DIRECTORY_NAME)).unwrap();
         fs::create_dir(directory.join(TRANSCRIPTION_DIRECTORY_NAME)).unwrap();
         let participants = ParticipantContext::empty_for_test();
-        let mut session = SessionStore::create(
+        SessionStore::create(
             &directory,
             NewSession {
                 session_id: "session-transcription",
@@ -3717,6 +3725,9 @@ mod tests {
             },
         )
         .unwrap();
+        // A historical playout-derived track manifest is sufficient here.
+        crate::session::make_legacy_recording_for_test(&directory);
+        let mut session = SessionStore::load(&directory).unwrap();
         for name in [
             PACKET_JOURNAL_FILE_NAME,
             PLAYOUT_JOURNAL_FILE_NAME,

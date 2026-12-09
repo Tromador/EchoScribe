@@ -149,6 +149,9 @@ fn continue_with_stages(
     stages: &dyn PipelineStages,
 ) -> Result<()> {
     let record = load_record(session_directory)?;
+    if record.packet_reconstruction_pending() {
+        bail!("an interrupted packet reconstruction has not published; run reconstruct again");
+    }
     match (record.format, record.state) {
         (
             PREVIOUS_SESSION_FORMAT_VERSION | RECORDING_SESSION_FORMAT_VERSION,
@@ -590,6 +593,30 @@ mod tests {
                 .map_err(anyhow::Error::new)
                 .map_err(StageError::accepted)
         }
+    }
+
+    #[test]
+    fn configured_continue_cannot_restore_a_pre_reconstruction_failure_boundary() {
+        let directory = ready_fixture("pending-repair");
+        let lease = SessionOperationLease::acquire(&directory).unwrap();
+        let mut session = SessionStore::load(&directory).unwrap();
+        session
+            .record_failure(3000, "work_manifest_build", "previous publication")
+            .unwrap();
+        session.begin_packet_reconstruction(4000).unwrap();
+        let stages = FakeStages::healthy();
+        assert!(
+            continue_with_stages(&directory, &lease, &stages)
+                .unwrap_err()
+                .to_string()
+                .contains("reconstruct")
+        );
+        assert!(stages.calls().is_empty());
+        assert_eq!(
+            SessionStore::load(&directory).unwrap().record(),
+            session.record()
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

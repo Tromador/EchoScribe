@@ -56,6 +56,7 @@ enum AudioWriter {
 
 /// Journal offsets keyed by the tuple referenced from playout evidence.
 struct PacketIndex {
+    format: u16,
     offsets: HashMap<PacketKey, u64>,
     records: u64,
     truncated_tail: bool,
@@ -269,7 +270,7 @@ pub(crate) fn replay_activity_session_files(
                         timestamp
                     )
                 })?;
-                let packet = read_packet_at(&mut packet_reader, *offset, key)?;
+                let packet = read_packet_at(&mut packet_reader, packet_index.format, *offset, key)?;
                 // The work builder does not need PCM, but it must still reject
                 // a playout decision whose retained Opus bounds are invalid.
                 let _ = opus_payload(&packet, opus_bounds)?;
@@ -386,7 +387,7 @@ fn replay_paths(
                         timestamp
                     )
                 })?;
-                let packet = read_packet_at(&mut packet_reader, *offset, key)?;
+                let packet = read_packet_at(&mut packet_reader, packet_index.format, *offset, key)?;
                 let payload = opus_payload(&packet, opus_bounds)?;
                 let elapsed_nanos = packet.arrival_nanos_since_session_start;
                 clock.observe(record.tick, elapsed_nanos);
@@ -669,10 +670,11 @@ fn build_packet_index(path: &Path) -> Result<PacketIndex> {
     let file = File::open(path)
         .with_context(|| format!("failed to open packet journal {}", path.display()))?;
     let mut reader = BufReader::new(file);
-    journal::read_file_header(&mut reader)
+    let format = journal::read_file_header(&mut reader)
         .with_context(|| format!("invalid packet journal header in {}", path.display()))?;
 
     let mut index = PacketIndex {
+        format,
         offsets: HashMap::new(),
         records: 0,
         truncated_tail: false,
@@ -680,7 +682,7 @@ fn build_packet_index(path: &Path) -> Result<PacketIndex> {
 
     loop {
         let offset = reader.stream_position()?;
-        match journal::read_record(&mut reader)
+        match journal::read_record(&mut reader, format)
             .with_context(|| format!("invalid packet journal record in {}", path.display()))?
         {
             ReadPacketRecord::Record(record) => {
@@ -702,11 +704,12 @@ fn build_packet_index(path: &Path) -> Result<PacketIndex> {
 
 fn read_packet_at(
     reader: &mut BufReader<File>,
+    format: u16,
     offset: u64,
     expected_key: PacketKey,
 ) -> Result<PacketRecord> {
     reader.seek(SeekFrom::Start(offset))?;
-    let ReadPacketRecord::Record(record) = journal::read_record(reader)? else {
+    let ReadPacketRecord::Record(record) = journal::read_record(reader, format)? else {
         bail!("packet index offset {offset} does not point to a complete packet record");
     };
     let actual_key = (record.ssrc, record.sequence, record.timestamp);

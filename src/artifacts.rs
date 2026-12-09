@@ -21,6 +21,9 @@ pub(crate) const LEGACY_PARTICIPANT_SNAPSHOT_FORMAT_VERSION: u16 = 1;
 pub(crate) const PARTICIPANT_SNAPSHOT_FORMAT_VERSION: u16 = 2;
 pub(crate) const LEGACY_TRACK_MANIFEST_FORMAT_VERSION: u16 = 1;
 pub(crate) const TRACK_MANIFEST_FORMAT_VERSION: u16 = 2;
+/// Packet-reconstructed tracks with persisted write positions and provenance.
+/// Independent of the participant snapshot format, unlike formats 1 and 2.
+pub(crate) const PACKET_TRACK_MANIFEST_FORMAT_VERSION: u16 = 3;
 pub(crate) const LEGACY_WORK_ITEM_MANIFEST_FORMAT_VERSION: u16 = 1;
 pub(crate) const WORK_ITEM_MANIFEST_FORMAT_VERSION: u16 = 2;
 pub(crate) const LEGACY_TRANSCRIPTION_RESULT_FORMAT_VERSION: u16 = 1;

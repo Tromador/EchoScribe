@@ -1,7 +1,10 @@
-//! Post-recording playout ranges and retained transcription work items.
+//! Post-recording activity ranges and retained transcription work items.
 //!
-//! Authoritative replay supplies activity and mapping evidence, while
-//! `tracks.json` supplies the observed speaker name and aligned source file.
+//! Packet-reconstructed sessions (track manifest format 3) take activity from
+//! the persisted segments actually written to each FLAC. Historical
+//! playout-derived sessions replay their playout journal, so ranges always
+//! match the audio their own tracks contain. `tracks.json` supplies the
+//! observed speaker name and aligned source file.
 //! Participant naming, role, and transcription policy always come from the
 //! immutable session-local TOML snapshot.
 
@@ -19,8 +22,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::{
     alignment::frame_span,
     artifacts::{
-        LEGACY_WORK_ITEM_MANIFEST_FORMAT_VERSION, TRANSCRIPTION_DIRECTORY_NAME,
-        WORK_ITEM_MANIFEST_FILE_NAME, WORK_ITEM_MANIFEST_FORMAT_VERSION,
+        LEGACY_WORK_ITEM_MANIFEST_FORMAT_VERSION, PACKET_TRACK_MANIFEST_FORMAT_VERSION,
+        TRANSCRIPTION_DIRECTORY_NAME, WORK_ITEM_MANIFEST_FILE_NAME,
+        WORK_ITEM_MANIFEST_FORMAT_VERSION,
     },
     config::SegmentationConfig,
     diagnostics::SAMPLE_RATE,
@@ -363,6 +367,14 @@ fn build_items_from_authority(
     }
     validate_tracks(session_directory, record.session_id.as_str(), &tracks)?;
 
+    if tracks.format == PACKET_TRACK_MANIFEST_FORMAT_VERSION {
+        // Packet reconstruction persisted the exact sample ranges written to
+        // each FLAC; those, not playout ticks, are the activity.
+        let candidates = packet_candidate_ranges(&tracks, merge_gap_ms)?;
+        let refined = refiner.refine(candidates)?;
+        return materialise_work_items(record.session_id.as_str(), refined, &tracks, &participants);
+    }
+
     let timeline = MappingTimeline::read_for_session(
         &session_directory.join(&record.files.events.path),
         record.files.playout.format,
@@ -461,6 +473,9 @@ fn validate_tracks(
 
     let mut incomplete_users = Vec::new();
     for track in &manifest.tracks {
+        if track.state == TrackState::NoDecodableAudio {
+            continue;
+        }
         if track.state != TrackState::Complete {
             incomplete_users.push(track.discord_user_id.clone());
             continue;
@@ -520,32 +535,75 @@ fn build_candidate_ranges(
     }
 
     let mut merged = Vec::new();
-    for (_, mut alignment) in users {
-        let mut current: Option<CandidateRange> = None;
-        for range in alignment.ranges.drain(..) {
-            match current.as_mut() {
-                Some(existing)
-                    if range.start_sample
-                        <= existing
-                            .end_sample
-                            .checked_add(merge_gap_samples)
-                            .unwrap_or(u64::MAX) =>
-                {
-                    existing.end_sample = existing.end_sample.max(range.end_sample);
-                    existing.source_end_sample =
-                        existing.source_end_sample.max(range.source_end_sample);
-                }
-                Some(_) => {
-                    merged.push(current.replace(range).expect("current range exists"));
-                }
-                None => current = Some(range),
-            }
-        }
-        if let Some(range) = current {
-            merged.push(range);
-        }
+    for (_, alignment) in users {
+        merge_user_ranges(alignment.ranges, merge_gap_samples, &mut merged);
     }
     Ok(merged)
+}
+
+/// Candidate ranges from format-3 segments, merged per user exactly as the
+/// historical builder merges playout frames.
+fn packet_candidate_ranges(
+    manifest: &TrackManifest,
+    merge_gap_ms: u64,
+) -> Result<Vec<CandidateRange>> {
+    let merge_gap_samples = merge_gap_ms
+        .checked_mul(SAMPLES_PER_MILLISECOND)
+        .ok_or_else(|| anyhow!("segmentation.merge_gap_ms is too large"))?;
+    let mut merged = Vec::new();
+    for track in &manifest.tracks {
+        let reconstruction = track.reconstruction.as_ref().ok_or_else(|| {
+            anyhow!(
+                "packet-reconstructed track for Discord user {} has no activity segments",
+                track.discord_user_id
+            )
+        })?;
+        let ranges = reconstruction
+            .segments
+            .iter()
+            .map(|[start, end]| CandidateRange {
+                discord_user_id: track.user_id(),
+                start_sample: *start,
+                end_sample: *end,
+                source_start_sample: *start,
+                source_end_sample: *end,
+            })
+            .collect();
+        merge_user_ranges(ranges, merge_gap_samples, &mut merged);
+    }
+    Ok(merged)
+}
+
+/// Merge one user's chronologically ordered ranges whose gap does not exceed
+/// the configured threshold. Different users are never merged.
+fn merge_user_ranges(
+    ranges: Vec<CandidateRange>,
+    merge_gap_samples: u64,
+    merged: &mut Vec<CandidateRange>,
+) {
+    let mut current: Option<CandidateRange> = None;
+    for range in ranges {
+        match current.as_mut() {
+            Some(existing)
+                if range.start_sample
+                    <= existing
+                        .end_sample
+                        .checked_add(merge_gap_samples)
+                        .unwrap_or(u64::MAX) =>
+            {
+                existing.end_sample = existing.end_sample.max(range.end_sample);
+                existing.source_end_sample =
+                    existing.source_end_sample.max(range.source_end_sample);
+            }
+            Some(_) => {
+                merged.push(current.replace(range).expect("current range exists"));
+            }
+            None => current = Some(range),
+        }
+    }
+    if let Some(range) = current {
+        merged.push(range);
+    }
 }
 
 fn validate_source_alignment(ranges: &[CandidateRange], manifest: &TrackManifest) -> Result<()> {
@@ -1357,7 +1415,7 @@ mod tests {
         )
         .unwrap();
         let participants = ParticipantContext::load(&source_participants).unwrap();
-        let mut session = SessionStore::create(
+        SessionStore::create(
             &directory,
             NewSession {
                 session_id: "session-work-items",
@@ -1369,6 +1427,9 @@ mod tests {
             },
         )
         .unwrap();
+        // Historical playout-derived corpus shape.
+        crate::session::make_legacy_recording_for_test(&directory);
+        let mut session = SessionStore::load(&directory).unwrap();
         session
             .transition(WorkflowState::RecordedClean, 2_000)
             .unwrap();
@@ -1377,7 +1438,7 @@ mod tests {
             .unwrap();
 
         let mut packets = File::create(directory.join(PACKET_JOURNAL_FILE_NAME)).unwrap();
-        journal::write_file_header(&mut packets).unwrap();
+        journal::write_legacy_file_header(&mut packets).unwrap();
         packets.sync_all().unwrap();
 
         let mut playout_file = File::create(directory.join(PLAYOUT_JOURNAL_FILE_NAME)).unwrap();
@@ -1461,6 +1522,139 @@ mod tests {
             .filter(|line| !line.is_empty())
             .map(|line| serde_json::from_slice(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn packet_segments_define_ranges_policy_and_global_order() {
+        use crate::track_manifest::{
+            ReconstructionProvenance, SsrcAttribution, TrackReconstruction,
+        };
+
+        let directory = test_directory("packet-segments");
+        fs::create_dir(directory.join(TRACK_DIRECTORY_NAME)).unwrap();
+        let source = directory.join("source-participants.toml");
+        fs::write(
+            &source,
+            "version = 2\n[participants.\"11\"]\nrole = \"gm\"\n\
+             [participants.\"33\"]\ntranscribe = false\n",
+        )
+        .unwrap();
+        let participants = ParticipantContext::load(&source).unwrap();
+        let mut session = SessionStore::create(
+            &directory,
+            NewSession {
+                session_id: "session-packet-items",
+                started_at_unix_millis: 1_000,
+                configuration_version: 2,
+                guild_id: "123",
+                channel_id: "456",
+                participants: &participants,
+            },
+        )
+        .unwrap();
+        session
+            .transition(WorkflowState::RecordedClean, 2_000)
+            .unwrap();
+        session
+            .transition(WorkflowState::ReadyForTranscription, 2_001)
+            .unwrap();
+
+        let track = |user: u64, segments: Vec<[u64; 2]>| {
+            let decoded = segments.iter().map(|[start, end]| end - start).sum();
+            let length = segments.last().unwrap()[1];
+            fs::write(directory.join(format!("tracks/user-{user}.flac")), b"audio").unwrap();
+            let mut description = TrackDescription::new(
+                user,
+                format!("User {user}"),
+                "participant".into(),
+                None,
+                format!("tracks/user-{user}.flac"),
+                TrackState::Complete,
+                length,
+                vec![user as u32],
+                None,
+            );
+            description.reconstruction = Some(TrackReconstruction {
+                complete_ordering: false,
+                packets: segments.len() as u64,
+                decoded_packets: segments.len() as u64,
+                invalid_packets: 0,
+                late_packets: 0,
+                decoded_samples: decoded,
+                delayed_runs: 0,
+                delayed_samples: 0,
+                segments,
+            });
+            description
+        };
+        let tracks = vec![
+            // A 7,200-sample (150 ms) gap merges; a long gap does not.
+            track(
+                11,
+                vec![[48_000, 52_800], [60_000, 62_000], [200_000, 201_000]],
+            ),
+            // Overlaps user 11 but remains a separate speaker.
+            track(22, vec![[50_000, 51_000]]),
+            // Recorded, but excluded from transcription by policy.
+            track(33, vec![[10, 960]]),
+        ];
+        let provenance = ReconstructionProvenance {
+            source: "packet_journal".into(),
+            algorithm: crate::reconstruction::ALGORITHM_VERSION,
+            packet_journal_format: journal::FORMAT_VERSION,
+            attribution: "event_order".into(),
+            arrival_clock_numerator: 1,
+            arrival_clock_denominator: 1,
+            reorder_window_nanos: crate::reconstruction::REORDER_WINDOW_NANOS,
+            packet_records: 5,
+            duplicate_packets: 0,
+            ssrcs: [(11, 3), (22, 1), (33, 1)]
+                .into_iter()
+                .map(|(user, packets)| SsrcAttribution {
+                    ssrc: user as u32,
+                    discord_user_id: user.to_string(),
+                    packets,
+                    held_for_identity: 0,
+                })
+                .collect(),
+        };
+        TrackManifest::new_packet_reconstructed("session-packet-items".into(), provenance, tracks)
+            .write(&directory)
+            .unwrap();
+
+        run_with_refiner(&directory, 750, &NoopRefiner, 3_000).unwrap();
+
+        let items = fs::read_to_string(directory.join(WORK_ITEM_MANIFEST_PATH))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<WorkItem>(line).unwrap())
+            .collect::<Vec<_>>();
+        let ranges = items
+            .iter()
+            .map(|item| {
+                (
+                    item.discord_user_id.as_str(),
+                    item.start_ms,
+                    item.end_ms,
+                    item.source_start_ms,
+                    item.source_end_ms,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ranges,
+            [
+                ("11", 1_000, 1_292, 1_000, 1_292),
+                ("22", 1_041, 1_063, 1_041, 1_063),
+                ("11", 4_166, 4_188, 4_166, 4_188),
+            ]
+        );
+        assert_eq!(items[0].role, "gm");
+        assert_eq!(
+            items.iter().map(|item| item.sequence).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     fn test_directory(label: &str) -> std::path::PathBuf {

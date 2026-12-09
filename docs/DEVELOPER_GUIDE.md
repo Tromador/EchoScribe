@@ -19,10 +19,15 @@ The central rule is:
 
 That produces a clear priority order:
 
-1. packet, playout, event, and workflow authority;
-2. routine per-user FLAC;
+1. packet, event, and workflow authority;
+2. routine per-user FLAC reconstructed from journalled packets;
 3. transcription;
-4. future downstream consumers.
+4. future downstream consumers, including real-time playout.
+
+Songbird's real-time playout is retained as evidence and as a separate
+facility for future live consumers. Its selections, deadlines, loss
+concealment and resynchronisation never determine archived audio or whether a
+recording is healthy.
 
 The design also preserves stable identities and timelines:
 
@@ -39,10 +44,12 @@ The repository root is one Cargo application named `echoscribe`.
 - Rust owns the CLI, Discord lifecycle, live capture, recording authority,
   recovery, workflow state, offline orchestration, and process lifetime.
 - Serenity supplies Discord gateway events and member identity evidence.
-- Songbird supplies voice connectivity, decrypted RTP, playout decisions, and
-  decoded mono PCM, including the current Discord voice encryption and DAVE
-  handling supported by Songbird.
-- Rust writes routine FLAC through `flac-codec`.
+- Songbird supplies voice connectivity and decrypted RTP, including the
+  current Discord voice encryption and DAVE handling supported by Songbird. Its
+  playout decisions and decoded PCM are retained as real-time evidence and
+  optional diagnostics only.
+- Rust decodes journalled Opus packets itself (`opus2`, one stateful decoder
+  per SSRC) and writes routine FLAC through `flac-codec`.
 - A repository-owned Python worker uses Parakeet through NVIDIA NeMo for local
   transcription.
 - Python never edits `session.json` and is never workflow authority.
@@ -99,18 +106,20 @@ cargo run --release --manifest-path <root>/Cargo.toml -- <arguments>
 | `artifacts.rs` | Canonical session artefact names and independent format versions. |
 | `session.rs` | Versioned `session.json`, state transition table, event records, validation, and atomic authority replacement. |
 | `telemetry.rs` | Songbird callback adapter, non-blocking capture submission, and RTP continuity telemetry. |
-| `capture.rs` | Session startup transaction, bounded ingress queue, authoritative consumer, fan-out, shutdown, finalisation, and recording disposition. |
-| `journal.rs` | Versioned packet journal read/write format. |
-| `playout.rs` | Versioned playout journal and Opus payload/loss evidence. |
-| `identity.rs` | Bounded SSRC-to-user resolution, display-name fallback, disconnect handling, and terminal continuity poisoning. |
+| `capture.rs` | Session startup transaction, bounded ingress queue, authoritative consumer, shutdown, finalisation, and recording disposition. |
+| `journal.rs` | Versioned packet journal read/write format (format 2 records event order; format 1 readable). |
+| `playout.rs` | Versioned playout journal: real-time evidence, and historical routine-audio authority for playout-derived sessions. |
+| `identity.rs` | Streaming SSRC-to-user packet attribution, display-name fallback, and disconnect grace. |
+| `reconstruction.rs` | The single packet reconstruction engine: canonical journal ordering, per-SSRC reordering and Opus decode, run placement, FLAC sink, provenance. |
 | `diagnostics.rs` | Optional live and recovered SSRC-keyed WAV writers. |
-| `live_flac.rs` | Bounded downstream encoder stage and one live writer per Discord user. |
-| `track_manifest.rs` | Versioned routine track manifest validation and atomic publication. |
+| `live_flac.rs` | Live reconstruction stage that follows the durable journals on its own thread and writes one FLAC per Discord user. |
+| `track_manifest.rs` | Versioned routine track manifest, including format-3 segments and provenance, validation and atomic publication. |
 | `flac_tracks.rs` | Older explicit SSRC-keyed offline FLAC export and full-decode verification. |
-| `recover.rs` | Authoritative journal replay, Opus decode/PLC, diagnostic WAV recovery, and legacy export. |
-| `routine_recovery.rs` | User-keyed routine FLAC regeneration, mapping replay, publication, and durable recovery evidence. |
+| `recover.rs` | Playout journal replay for diagnostic WAV, legacy export and historical playout-derived sessions. |
+| `routine_recovery.rs` | User-keyed routine FLAC regeneration (packet reconstruction, or historical playout replay), publication, and durable recovery evidence. |
+| `packet_repair.rs` | `reconstruct`: staged, verified rebuild of every track of a stopped session from its packet journal. |
 | `continuation.rs` | Recording-recovery validation and transition back to `ready_for_transcription`. |
-| `work_items.rs` | Playout-derived candidate ranges, merge policy, refinement interface, stable global work manifest. |
+| `work_items.rs` | Candidate ranges from reconstructed segments (or historical playout replay), merge policy, refinement interface, stable global work manifest. |
 | `operation_lease.rs` | Exclusive per-session operating-system lock shared by recording, finalisation and mutating offline operations. |
 | `stage.rs` | Distinguishes pre-acceptance refusal from failure after a pipeline stage has begun publication. |
 | `transcription.rs` | Rust worker orchestration, result-prefix validation, failure publication, rewind continuation, and transcript rendering. |
@@ -141,7 +150,7 @@ has no workflow or transcript authority.
 ```text
 Discord gateway                     Discord voice
        |                                  |
-       | member and voice state           | RTP, playout, decoded PCM, ticks
+       | member and voice state           | RTP, playout, decoded PCM
        +-------------------+--------------+
                            v
                   Songbird callbacks
@@ -154,24 +163,24 @@ Discord gateway                     Discord voice
            +---------------+----------------+
            |               |                |
            v               v                v
-      journals       identity router   optional WAV
-                           |
-                    resolved user PCM
-                           |
-                    non-blocking send
-                           v
-                 bounded live FLAC queue
-                           |
-                  per-user FLAC writers
+   packets.dat +     playout.dat       optional WAV
+   events.ndjson     (evidence)        (playout PCM)
+           |
+   durable files, read behind capture
+           v
+   live reconstruction thread (shared engine)
+           |
+   per-user FLAC writers
 ```
 
-The initial callback queue carries packet, event, combined playout/decoded-audio,
-and routing-tick records. It is bounded at 4,096 records. Callbacks use
-`try_send`; they never wait for capacity or perform file/codec work.
+The callback queue carries packet, event and combined playout/decoded-audio
+records. It is bounded at 4,096 records. Callbacks use `try_send`; they never
+wait for capacity or perform file/codec work.
 
 The single capture consumer owns authoritative ordering and all journal
-writers. Derived FLAC encoding is separated behind another queue after the
-consumer has recorded and routed the input.
+writers. It never hands audio to the FLAC stage: the journal files are the
+queue between them, so a slow derived consumer cannot cause accepted
+recording data to be dropped.
 
 ### 5.2 Post-recording path
 
@@ -212,10 +221,10 @@ Not every file which looks useful has equal standing.
 | `session.json` | Workflow authority and internal artefact manifest | No |
 | session `participants.toml` | Immutable participant context for that session | No |
 | `packets.dat` | Decrypted packet recording authority | No |
-| `playout.dat` | Playout/loss and decoded-duration authority | No |
 | `events.ndjson` | Identity, mapping, disconnect, and continuity-failure evidence | No |
+| `playout.dat` | Real-time playout evidence; routine-audio authority only for historical playout-derived sessions | No |
 | routine FLAC | Derived aligned audio product | Yes, when journals/evidence remain healthy |
-| `tracks.json` | Derived track disposition and provenance | Reconstructable only with retained evidence/context |
+| `tracks.json` | Derived track disposition, write positions and provenance | Reconstructable only with retained evidence/context |
 | `work-items.jsonl` | Deterministic derived transcription plan | Yes from healthy recording artefacts and the chosen segmentation setting |
 | `results.jsonl` | Structured transcript authority | Only by retranscription |
 | partial/final text | Human-readable derived view | Yes from validated results |
@@ -255,7 +264,10 @@ changes as versioned compatibility decisions, not ordinary struct edits.
 Current independent versions are:
 
 - participant snapshot: 2, with format 1 still readable;
-- routine track manifest: 2, with format 1 still readable;
+- packet journal: 2, with format 1 still readable;
+- routine track manifest: 3 for packet-reconstructed tracks; formats 2 and 1
+  (playout-derived, tied to the participant snapshot format) remain readable
+  for historical sessions with format-1 packet journals;
 - work-item records: 2, with format 1 still readable;
 - transcription result records: 2, with format 1 still readable;
 - readable transcript: 2, with format 1 still readable;
@@ -313,6 +325,23 @@ ready_for_transcription -> awaiting_operator # accepted post-recording stage fai
 Every transition is validated before atomic persistence. Failure records are
 append-only evidence; successful repair does not delete history.
 
+Packet reconstruction (`reconstruct`) is the one route out of a stopped state,
+including `complete`, back to the ready boundary:
+
+```text
+any stopped state
+    -> awaiting_operator         # packet_reconstruction_started; format 4,
+                                 # work/result/transcript references removed
+        -> ready_for_transcription   # packet_reconstruction_published
+```
+
+The started checkpoint opens a new epoch. Checkpoint evidence recorded before
+it, such as `work_manifest_built`, recovery checkpoints and transcription
+resume targets, remains in history but no longer describes current authority.
+`SessionRecord::current_epoch_checkpoints` is the only view used for those
+decisions. While a started reconstruction has not published, recovery and
+continuation refuse and direct the operator to run `reconstruct` again.
+
 ## 8. Session creation as a transaction
 
 `capture::start` treats startup as a small transaction:
@@ -353,16 +382,20 @@ result authority.
 
 - speaking-state updates, which carry SSRC-to-user mapping evidence;
 - RTP packets, retained as decrypted packet records;
-- voice ticks, which supply decoded PCM, playout decisions, losses, and a
-  global clock for pending identity expiry.
+- voice ticks, which supply Songbird's real-time playout decisions, losses and
+  decoded PCM.
 
 Each playout decision and its optional decoded PCM occupy a single ingress
-record. The capture consumer writes the decision before routing PCM, with
-no intervening identity event. A rejected combined record counts as one
-queue drop and increments both applicable playout and audio loss counters.
+record. They are journalled as real-time evidence and feed the optional
+diagnostic WAV; they are not routed to routine tracks. A rejected combined
+record counts as one queue drop and increments both applicable playout and
+audio loss counters.
 
 Callback telemetry is observational. Authoritative persistence happens in the
-capture consumer.
+capture consumer. Packet journal format 2 appends, to each format-1 record
+body, a little-endian u64 counting the event-journal records written before
+the packet in consumer order. This reproduces the exact interleaving of
+identity evidence and packets for replay.
 
 ### 9.3 Journal durability
 
@@ -373,61 +406,112 @@ The consumer uses buffered writers. Current tuning is:
 - storage data synchronisation every 30 seconds;
 - final flush and synchronisation during shutdown.
 
-These intervals bound ordinary buffered loss; they are not permission to treat
-the journals casually. Any enqueue rejection on the shared capture ingress is
-a recording-integrity fault.
+The writer synchronises each identity event before stamping subsequent
+packets with its event position. Checkpoints and shutdown also synchronise
+dependent writes in event-first order.
+Any packet or event enqueue rejection is an authoritative recording-integrity
+fault (`capture_authoritative_drop`). A playout-only rejection loses real-time
+evidence only; it is recorded as `playout_evidence_drop` and does not affect
+archived audio or the recording disposition. A playout file creation, write,
+flush or sync error disables that writer and records `playout_evidence_io`.
 
-### 9.4 Identity routing
+### 9.4 Packet attribution
 
-Decoded PCM is received by SSRC but routine tracks are keyed by Discord user ID.
-The identity router never guesses.
+Packets arrive by SSRC but routine tracks are keyed by Discord user ID.
+`identity::PacketAttribution` never guesses:
 
-Current pending limits are:
+- positive mapping evidence owns an SSRC from then on;
+- a packet with no positive mapping is held, without a deadline, and released
+  to the next positive mapping journalled for its SSRC (delayed identity);
+- disconnect evidence retires each positively mapped SSRC of that user into a
+  100 ms half-open grace interval measured on packet arrival time; packets
+  after it are held like unmapped audio;
+- a reconnect on a new SSRC routes to the same user track;
+- packets still held when the journals end are explicitly unattributed. This
+  records `unattributed_packets`, stops at the operator boundary, and makes
+  continuation refuse.
 
-- 250 voice ticks of age, nominally five seconds;
-- 96,000 retained PCM samples per unresolved SSRC;
-- 32 concurrently pending unresolved SSRCs.
-
-Limits are checked before retaining the triggering frame. Global routing ticks
-expire a silent unresolved SSRC even if it sends no further frames.
-
-When a late mapping identifies an abandoned SSRC, the logical user track is
-poisoned. Later PCM from a replacement SSRC cannot make the same user appear
-healthy after known missing audio. Disconnect evidence retires each positively
-mapped SSRC into a 100 ms half-open grace interval. Frames on that exact SSRC
-before the deadline remain attributed to the departed user; positive mapping
-evidence for the SSRC ends retirement immediately, and frames at or after the
-deadline return to ordinary unresolved handling. Display identity remains
-available for reconnection.
+Attribution consumes events and packets in one canonical order. For format-2
+journals that is the recorded event position. Historical format-1 packets are
+placed after every event whose timestamp does not exceed their arrival time.
+Held packets are retained in memory until resolution, so a long-unmapped SSRC
+grows memory, roughly 10 KB/s per SSRC, rather than losing audio.
 
 ### 9.5 Diagnostic WAV
 
-When enabled, decoded SSRC audio is sent to the optional diagnostic writer
-without waiting for user mapping. Diagnostic output therefore remains useful
-for identity investigation. Its errors abandon diagnostics without damaging
-journals or routine FLAC.
+When enabled, Songbird's decoded playout PCM is sent by SSRC to the optional
+diagnostic writer. Its errors abandon diagnostics without damaging journals or
+routine FLAC.
 
-### 9.6 Live FLAC stage
+### 9.6 Packet reconstruction and the live FLAC stage
 
-The live FLAC queue is bounded at 1,024 routed PCM frames. The capture consumer
-uses a strictly non-blocking enqueue.
+`reconstruction.rs` is the only implementation that turns journals into
+routine audio. Live recording, `recover`, `reconstruct` and continuation
+validation all use it. It is a deterministic function of the journal contents
+and the arrival-clock scale. New manifests record algorithm 2 and a one-second
+lookahead measured in journal arrival time.
 
-Queue telemetry includes accepted frames, high-water mark, enqueue failures,
-warning crossings, and abandoned users. A warning is emitted at 75% and
-re-armed only after depth falls below 50%.
+- **Ownership and decoding.** Each journal-supported transport lifetime gets
+  a fresh Opus decoder and extended RTP sequence space. Positive owner changes
+  and a positive mapping after disconnect start new lifetimes. Repeated
+  active mappings keep the current lifetime. The disconnect grace interval
+  can still attribute a retiring transport's final packets.
+- **Ordering.** Journal-wide progress advances lookahead for every transport,
+  including startup. Each user's earliest buffered run must be eligible before
+  it can be appended. A disconnect orders the retiring generation before the
+  replacement. Within a generation the scheduler merges transport heads by run
+  anchor, with lifetime order breaking ties. Packets within a lifetime retain
+  sender sequence order.
+- **Placement.** A contiguous sequence and timestamp advance by the previous
+  packet's native decoded length. A new run uses scaled arrival time. When its
+  head arrives behind a contiguous successor, the engine projects the
+  successor's arrival back by their native sample distance. Overlapping runs
+  retain all their samples. Empty or undecodable packets end a run.
+- **Exceptional replay.** If evidence precedes a user's committed order, the
+  consumer defers that track. It also defers a track when a gap fill connects
+  an earlier-arriving successor to a run and changes its committed start.
+  At finalisation it reads the journals again,
+  buffers the affected user's complete input and uses the same ordering,
+  decoding and placement functions. It replaces the unpublished output and
+  verifies the FLAC before publication. Other users retain incremental output.
+- **Accounting.** Exact duplicate packets are counted and skipped. Conflicting
+  packets with the same key, or a journalled RTP header that disagrees with
+  its metadata, are hard errors. Undecodable payloads are counted, add no
+  samples and end the run.
 
-One managed encoder loop owns writers keyed by Discord user. Each writer:
+The live stage runs this engine on a dedicated thread that follows
+`packets.dat` and `events.ndjson` as they are flushed. It reads only complete
+records and waits for the events a packet depends on. It may fall behind
+capture and catch up in batches, but it never blocks capture and cannot drop
+accepted data. Each user's writer:
 
-- starts as `tracks/user-<id>.flac.part`;
-- inserts leading and internal silence to reach the absolute session sample
-  position of each frame;
+- starts as `tracks/user-<id>.flac.part` on first audio;
+- inserts leading and internal silence to reach each run's sample position;
 - accepts successive SSRCs belonging to the same user;
-- retains SSRC provenance;
-- is never restarted after terminal continuity or encoder failure.
+- is abandoned, not restarted, after an encoder error. Timing continues, and
+  the track is recovered later from the journals.
 
 Routine tracks are aligned mono 48 kHz FLAC sourced from 16-bit PCM and are
 written incrementally during recording. Normal creation does not require a
-whole-session post-recording export.
+whole-session post-recording export. Because the stage and offline replay run
+the same engine over the same journals, their PCM, sample positions and work
+items agree.
+
+Track manifest format 3 records, per track, the exact `segments` (half-open
+sample ranges) written from decoded packets, together with packet accounting.
+At manifest level it records provenance: source, algorithm, packet journal
+format, attribution mode, arrival-clock scale, reorder window, packet and
+duplicate counts, and per-SSRC attribution with held-for-identity counts.
+A track rebuilt with complete input records `complete_ordering`. A user whose
+attributed packets were all undecodable has state `no_decodable_audio`,
+zero segments, and an empty path. The packet counts remain available and
+work-item generation skips that user. An encoder failure makes the track
+incomplete and leaves its contiguous sample prefix unknown.
+
+### 9.7 Historical playout-derived alignment
+
+Sessions with format-1 packet journals and track manifests 1 or 2 keep their
+playout-derived audio until explicitly reconstructed.
 
 Playout journal format 3 extends the 31-byte format-2 record body to 47 bytes
 by appending two little-endian u64 fields: elapsed nanoseconds at the original
@@ -445,21 +529,11 @@ and loss-concealment lengths when recovering or rebuilding work items. The
 journal header and session declaration must agree; a format-2 journal is not
 automatically converted to format 3.
 
-A rejection at the downstream live FLAC queue abandons only the affected
-user's track. Shared ingress rejections are classified durably by packet,
-event, playout and routing-tick counts; decoded-audio drops are a subset of
-playout drops, not additional rejected records. Any authoritative loss or
-inconsistent classification records `capture_authoritative_drop` and blocks
-continuation. In format 3, a combined playout/PCM rejection cannot be repaired
-by rebuilding FLAC.
-
-Maintenance-only loss records `capture_routing_tick_drop`. It may affect
-routing decisions, so every affected routine track is conservatively
-incomplete and must be recovered from intact journals before continuation.
-With no attributable audio there are no tracks to rebuild. Historical
-format-2 aggregate queue failures remain recoverable when their counts
-establish that only separately queued decoded PCM was lost; the same
-aggregate cannot establish audio-only loss in format 3.
+Historical failure evidence keeps its original meaning for those sessions.
+`capture_routing_tick_drop` (maintenance-only loss of the retired router's
+ticks) requires every affected track to be recovered before continuation.
+Format-2 aggregate queue failures remain recoverable when their counts
+establish that only separately queued decoded PCM was lost.
 
 ## 10. Shutdown and track publication
 
@@ -473,19 +547,28 @@ cannot initiate a second join.
 2. request voice leave if a call exists;
 3. shut down the gateway;
 4. close and drain all accepted capture records;
-5. drain all accepted FLAC records;
-6. finalise encoders;
-7. flush and synchronise journals/tracks;
-8. publish track dispositions;
-9. publish workflow state.
+5. flush and synchronise the journals;
+6. declare the journals complete to the live reconstruction stage, which
+   reads them to the end, releases all reordering and held state, and
+   finalises and synchronises every encoder;
+7. publish track dispositions with segments and provenance;
+8. publish workflow state.
+
+The shutdown report includes the reconstruction stage's packet count, its
+maximum observed backlog behind capture, and the drain time after the journals
+were declared complete.
 
 Callbacks completing after the cutoff are not queue drops. The cutoff
 serialises with in-flight callbacks so no new partial voice tick is admitted
 after it. A membership fault sets the cutoff immediately upon observation;
 an intentional leave after shutdown begins is not a membership fault.
 Unexpected consumer termination wakes orchestration without requiring
-Ctrl-C; on ordinary consumer errors, the durable failure recorder is joined
-before the terminal session update.
+Ctrl-C. The reconstruction stage is always joined, whatever the consumer
+outcome, before the terminal session update.
+
+If the live stage fails outright, finalisation records `live_reconstruction`,
+scans the journals to list every attributable user, and publishes all of their
+tracks as incomplete for `recover`.
 
 For each healthy routine track, finalisation performs:
 
@@ -506,7 +589,36 @@ publication. `verify` provides the explicit expensive whole-file check.
 
 ## 11. Authoritative replay and recovery
 
-`recover.rs` is the common decoder for current recovery and diagnostic export:
+### 11.1 Packet-reconstructed sessions
+
+A session uses packet reconstruction when its packet journal is format 2 or
+its track manifest is format 3. For these sessions:
+
+- `recover` first scans attribution over the complete journals, without
+  decoding, to discover every attributable user. It refuses if any packet
+  remains unattributed. It then selects targets as described below, and runs
+  the shared engine with FLAC sinks only for those targets. It reuses the
+  arrival-clock scale recorded in the existing manifest. A new format-2
+  recording defaults to 1/1. A historical packet journal with missing timing
+  provenance requires `reconstruct` with an explicit scale.
+- Recovery of an interrupted format-2 capture persists `files.journal_cutoff`
+  in the session record. It counts complete event lines and packet bytes up to
+  the first torn record or unavailable event dependency. All subsequent passes
+  read that prefix. Malformed complete records and decreasing event positions
+  in the prefix fail validation. Both raw journals retain their original bytes.
+- Each target with decodable audio is written to `user-<id>.flac.part.recovering`, fully verified
+  (PCM MD5, format, exact length), and published through the normal `.part`
+  lifecycle. `tracks.json` receives fresh provenance and the targets' segments.
+  Non-target tracks are untouched, because reconstruction is deterministic.
+- Continuation repeats the attribution scan. It requires the manifest's
+  provenance (packet count, SSRC-to-user pairs, attributed packets) to describe
+  the current journal, and requires every attributed user to have a complete,
+  fully verified track or an explicit all-undecodable disposition.
+
+### 11.2 Historical playout-derived sessions
+
+`recover.rs` is the common decoder for historical playout-derived recovery and
+for diagnostic export:
 
 1. index packet records by SSRC, RTP sequence, and timestamp;
 2. replay playout decisions in recorded order;
@@ -575,15 +687,46 @@ Recording continuation independently validates:
 This avoids trusting a derived manifest to prove that its own user set is
 complete.
 
+### 11.3 Historical repair with `reconstruct`
+
+`packet_repair.rs` rebuilds every routine track of a stopped session from its
+packet journal. Its purpose is to replace playout-derived audio which omitted
+captured packets. It refuses `recording` (use `recover`) and any session with
+an authoritative capture fault. Format-1 journals require an explicit
+arrival-clock scale `N/D`; the command prints the recording's own evidence for
+one. That evidence is the median arrival time per 20 ms of contiguous media
+and the wall-duration to last-arrival ratio. Format-2 journals default to
+1/1. The scale is persisted as provenance and reused by later recovery.
+
+Publication order:
+
+1. Reconstruct every user into `tracks/.packet-reconstruction/` and fully
+   verify each file. Any failure removes the staging directory and changes
+   nothing.
+2. `begin_packet_reconstruction`: format 4, `awaiting_operator`, references to
+   work items, results and transcript removed, epoch started.
+3. Move the fixed-path `work-items.jsonl`, `results.jsonl`, `transcript.txt`
+   and `transcript.partial.txt` to `transcription/superseded/<unix-millis>/`.
+4. Rename each staged track over `tracks/user-<id>.flac` and remove any
+   `.flac.part`. Publish the format-3 manifest.
+5. `publish_packet_reconstruction`: manifest format 3, `ready_for_transcription`.
+
+An interruption after step 2 leaves a pending reconstruction which only
+`reconstruct` can complete. Recording times, failures, checkpoints and the
+journals are never modified. Earlier retranscription generation directories
+remain on disk, unreferenced.
+
 ## 12. Work-item generation
 
-The current range builder derives candidate activity from playout decisions,
-not from audio-energy VAD.
+Candidate activity never comes from audio-energy VAD. For packet-reconstructed
+sessions (track manifest format 3) it is exactly the `segments` written to
+each FLAC, read from `tracks.json` without replaying journals. Historical
+playout-derived sessions replay their playout decisions with the alignment
+their own tracks used. A work manifest therefore always describes the audio
+its source tracks actually contain, never replaced files beneath old offsets.
 
-For each safely attributed decoded frame it builds a sample-domain range on the
-user's aligned track. Nearby same-user ranges are merged when the intervening
-gap is no greater than `merge_gap_ms`. Different speakers remain separate even
-when they overlap.
+Nearby same-user ranges are merged when the intervening gap is no greater than
+`merge_gap_ms`. Different speakers remain separate even when they overlap.
 
 The builder then:
 
@@ -994,10 +1137,12 @@ ownership.
 
 ### 18.4 Add a live derived consumer
 
-Attach it downstream of the authoritative consumer through a bounded queue.
-The authoritative path must use a non-blocking enqueue and retain distinct
-metrics. Define queue-full, worker-error, shutdown-drain, and abandonment
-semantics before allowing the output to influence workflow state.
+Prefer following the durable journals, as the live reconstruction stage does:
+the consumer may lag but can never cause accepted evidence to be dropped. If a
+queue is unavoidable, attach it downstream of the authoritative consumer, use
+a non-blocking enqueue and retain distinct metrics. Define queue-full,
+worker-error, shutdown-drain, and abandonment semantics before allowing the
+output to influence workflow state.
 
 Do not add filesystem, codec, Python, HTTP, or unbounded buffering work to a
 Songbird callback.
@@ -1028,7 +1173,7 @@ Do not silently add a field under the same strict format number.
 
 The current worker-side VAD is an accept/reject presence gate and deliberately
 does not alter ranges. If later evidence justifies boundary adjustment or
-splitting, implement `RangeRefiner` rather than bypassing the playout-derived
+splitting, implement `RangeRefiner` rather than bypassing the segment-derived
 candidate pipeline. Preserve:
 
 - per-user aligned sample ranges;
@@ -1039,18 +1184,19 @@ Do not call archived scripts from the application.
 
 ### 18.8 Add future live transcription
 
-The intended seam is another bounded consumer after resolved user PCM fan-out:
+The intended seam is a separate consumer of Songbird's real-time playout (or a
+latency-bounded follower of the journals), never the archival path:
 
 ```text
-resolved user PCM
+real-time user PCM
     -> utterance assembler
     -> chronological queue
     -> persistent Python worker
     -> structured running transcript
 ```
 
-It must not replace packet/playout/event authority, routine FLAC, stable user
-identity, or the retained structured transcript contract. Live facilitation or
+Its deadlines and losses must not affect packet/event authority, routine FLAC,
+stable user identity, or the retained structured transcript contract. Live facilitation or
 domain-specific assistance is a later consumer of structured output, not a
 reason to filter the master record.
 
@@ -1064,6 +1210,9 @@ Prefer focused checks during development:
 ```sh
 cargo test config::tests
 cargo test identity::tests
+cargo test reconstruction::tests
+cargo test live_flac::tests
+cargo test packet_repair::tests
 cargo test capture::tests
 cargo test transcription::tests
 cargo test orchestration::tests
@@ -1155,6 +1304,8 @@ The following are extension points, not partially hidden features:
 - transcription is local; cloud processing, Runpod, and deployment to Mort are
   outside the current application boundary;
 - diagnostic WAV and SSRC-keyed export remain separate from routine user FLAC;
+- Songbird real-time playout is journalled but has no consumer yet; it is the
+  intended seam for live assistance and must stay out of the archival path;
 - automatic recording recovery and automatic transcription retry are forbidden.
 
 Build new functionality onto the existing authority and fan-out contracts. Do

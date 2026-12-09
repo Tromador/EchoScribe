@@ -22,9 +22,11 @@ join the configured Discord voice channel
     -> publish structured and plain-text transcripts
 ```
 
-EchoScribe also retains packet, playout, identity, and workflow evidence. If a
-derived FLAC track is damaged, it can normally be regenerated without asking
-Discord to provide the session again.
+EchoScribe retains every received voice packet and the identity evidence
+needed to attribute it. Each per-user FLAC is reconstructed from those packets,
+so audio that Discord delivered is kept even if real-time playout would have
+skipped it. If a derived FLAC track is damaged, it can be regenerated from the
+same packets without asking Discord to provide the session again.
 
 Known failures stop at a safe boundary. Recovery and continuation are explicit
 operator actions; EchoScribe does not respond to a fault by automatically
@@ -36,8 +38,9 @@ The current application provides:
 
 - Discord voice capture through Serenity and Songbird;
 - durable recording journals;
-- live, session-aligned, per-user FLAC tracks;
-- deterministic track recovery from the journals;
+- per-user FLAC tracks reconstructed from the packet journal during recording,
+  aligned on one session timeline;
+- deterministic track recovery and repair from the journals;
 - chronological Parakeet transcription;
 - resumable transcription with durable progress;
 - complete, atomic retranscription of a finished session;
@@ -237,7 +240,7 @@ Unknown or misspelt fields are rejected instead of being silently ignored.
 | `segmentation.vad_enabled` | When true, the configured VAD policy gates complete work-item ranges before Parakeet. When false, every work item is decoded. |
 | `segmentation.vad_detectors` | Nonempty list of distinct detector names: `silero`, `marblenet`, `firered`. Defaults to `["silero"]` if omitted. |
 | `segmentation.vad_min_votes` | Minimum number of positive detector votes required for admission, from 1 to the number of selected detectors. Defaults to 1 if omitted. |
-| `segmentation.merge_gap_ms` | Playout gaps no larger than this are merged for the same user. Must be greater than zero. |
+| `segmentation.merge_gap_ms` | Silence between one user's reconstructed speech no larger than this is merged into one work item. Must be greater than zero. |
 
 `output_directory`, the participant file, and the vocabulary file are resolved
 relative to the directory containing the named main configuration—not relative
@@ -347,8 +350,10 @@ Normal shutdown then:
 
 1. stops accepting recording callbacks;
 2. leaves the voice channel and shuts down the gateway;
-3. closes and drains accepted capture records;
-4. finalises healthy routine FLAC encoders;
+3. closes and drains accepted capture records and synchronises the journals;
+4. lets the background packet reconstruction finish the journals and
+   finalise every routine FLAC (it may have been running a few seconds behind;
+   it never skips audio to catch up);
 5. publishes `tracks.json` and recording state;
 6. builds or reuses the work manifest;
 7. runs one Python transcription worker;
@@ -427,10 +432,10 @@ The important roles are:
 |---|---|
 | `session.json` | Current workflow authority, artefact references, failures, and checkpoints. |
 | `participants.toml` | Immutable session-local participant context. |
-| `packets.dat` | Decrypted packet journal used for recording recovery. |
-| `playout.dat` | Authoritative playout and loss decisions. |
-| `events.ndjson` | SSRC mapping, identity, disconnect, and routing-failure evidence. |
-| `tracks.json` | Current per-user routine-track manifest. |
+| `packets.dat` | Every received, decrypted voice packet: the audio authority. |
+| `events.ndjson` | SSRC mapping, identity and disconnect evidence used to attribute packets. |
+| `playout.dat` | Songbird's real-time playout decisions, retained as evidence. Only older sessions that have not been reconstructed use it for their audio. |
+| `tracks.json` | Current per-user routine-track manifest, including the exact sample ranges of reconstructed speech and how it was reconstructed. |
 | `tracks/user-<id>.flac` | Complete session-aligned routine audio for one Discord user. |
 | `*.flac.part` | Incomplete track. It must not be treated as healthy merely because it decodes. |
 | `work-items.jsonl` | Deterministic chronological transcription plan. |
@@ -439,11 +444,15 @@ The important roles are:
 | `transcript.txt` | Final rebuildable human-readable transcript. |
 | `worker.lock` | Incidental operating-system coordination file, not evidence that a worker is currently alive. |
 
-Every routine FLAC is mono, 48 kHz, and sourced from 16-bit PCM. New recordings
-use absolute sample positions on a shared session timeline. Oversized
-packet-loss concealment buffers do not extend that timeline. Existing
-recordings retain their original track positioning and remain usable without
-conversion.
+Every routine FLAC is mono, 48 kHz, and sourced from 16-bit PCM. Each speaker's
+packets are decoded in order. Each continuous stretch of speech is placed at
+the time its first packet arrived, on a timeline shared by all speakers.
+Missing packets become silence; no audio is invented to fill them.
+
+Older recordings keep their original playout-derived tracks and remain usable
+without conversion, unless you explicitly repair them with `reconstruct`.
+After a repair, the previous transcription files are kept under
+`transcription/superseded/<time>/` for comparison.
 
 Do not delete the journals merely because the FLACs or transcript exist if you
 want to retain recording-recovery capability.
@@ -546,11 +555,19 @@ Fully decodes every routine track marked complete in `tracks.json`, checks the
 FLAC PCM MD5, validates its audio format, and compares decoded length with the
 manifest. It is read-only and can be expensive for long sessions.
 
-Routine clean shutdown deliberately does not pay for this whole-file pass.
+On clean shutdown EchoScribe verifies any track it had to rebuild because
+packets arrived too late to append in sender order. Other tracks finish
+incrementally. A participant with only undecodable packets appears in
+`tracks.json` as `no_decodable_audio`. Other speakers can proceed to
+transcription. Loss of the optional `playout.dat` does not block a
+packet-derived recording or its transcription.
 
 ### 10.5 `echoscribe recover <session> [user-id ...]`
 
-Regenerates routine per-user FLAC from the authoritative journals.
+Regenerates routine per-user FLAC from the authoritative journals. Current
+sessions rebuild from the packet journal with the same reconstruction used
+during recording, reusing the timing settings recorded in `tracks.json`. Older
+playout-derived sessions are rebuilt the way they were originally made.
 
 - With no user IDs, it selects incomplete tracks, newly discovered speakers,
   and tracks still requiring a successful recovery.
@@ -571,12 +588,52 @@ the original stop time and any missing buffered suffix remain unknown; recovery
 records that interruption durably and requires every routine track to be
 rebuilt before continuation. It can reconstruct missing track manifest entries
 from attributable journal activity, but does not silently replace malformed
-metadata or accept truncated authoritative journals.
+metadata. For an interrupted format-2 capture, recovery records the last
+usable packet byte and complete event count in `session.json`. It preserves
+both raw files and uses that cutoff for replay and continuation. A historical
+format-1 packet journal whose timing settings have been lost requires
+`reconstruct` with an explicit scale.
 
 Recovery writes through the normal `.flac.part` to `.flac` publication
 lifecycle, updates `tracks.json`, records durable recovery evidence, and leaves
 the session in `awaiting_operator`. It never continues the pipeline
-automatically.
+automatically. It refuses if any packet cannot be attributed to a Discord
+user, or while an interrupted `reconstruct` is pending.
+
+### 10.5a `echoscribe reconstruct <session> [N/D]`
+
+Rebuilds every routine track of a stopped session from its packet journal,
+including a `complete` session. Use it to repair older recordings whose
+playout-derived tracks are missing captured audio. Recording evidence is
+never changed: the journals, participant snapshot, recording times and failure
+history are kept.
+
+The command:
+
+1. reconstructs every track into `tracks/.packet-reconstruction/` and fully
+   verifies each one; if anything fails, nothing in the session changes;
+2. withdraws the old work items, results and transcript, and moves those files
+   to `transcription/superseded/<time>/`;
+3. replaces the tracks and `tracks.json`;
+4. leaves the session `ready_for_transcription`.
+
+If it is interrupted after step 1, run the same command again to finish. Other
+recovery and continuation commands refuse until it has.
+
+`N/D` is an exact arrival-clock scale applied to packet arrival times. New
+recordings default to `1/1`. Older recordings (packet journal format 1) need an
+explicit value. The command prints the recording's own evidence for choosing
+it: the median arrival time per 20 ms of continuous speech, and the ratio of
+wall duration to last packet arrival. Use the scale both agree on, for example
+`10/9` when arrivals average 18 ms. Without a scale it prints that evidence
+and stops. The chosen scale is recorded in `tracks.json`.
+
+Then transcribe with your chosen settings:
+
+```sh
+echoscribe reconstruct recordings/session-... 10/9
+echoscribe continue recordings/session-... echoscribe.toml
+```
 
 ### 10.6 `echoscribe continue <session>`
 
@@ -585,9 +642,10 @@ Validates recording recovery only. It requires a format-3 or format-4
 transcription results. For a stranded `recording` state, use explicit
 `recover` first.
 
-The command replays authoritative activity, requires every decoded frame to be
-safely attributable, verifies complete routine tracks, and refuses unresolved
-recording-integrity faults. On success it advances to
+The command re-reads the authoritative journals, requires every packet (or, in
+older sessions, every decoded frame) to be safely attributable, checks that
+`tracks.json` describes those journals, verifies complete routine tracks, and
+refuses unresolved recording-integrity faults. On success it advances to
 `ready_for_transcription`; it does not transcribe because no configuration was
 provided.
 
@@ -860,23 +918,27 @@ Read-only `inspect` and `verify` do not take exclusive ownership.
 At shutdown, EchoScribe reports:
 
 - capture queue accepted/consumed records and drops;
-- packet, event, playout, audio, and routing-tick counts, including classified
-  ingress drops;
+- packet, event, playout and audio counts, including classified ingress drops;
 - capture queue high-water mark;
 - journal checkpoint and storage-sync counts;
-- identity-routing resolutions and abandonments;
-- live FLAC queue depth/high-water/failures;
-- per-user FLAC frame, sample, silence, and SSRC information;
+- packet reconstruction: packets read, the largest backlog behind capture, and
+  how long it took to finish after capture stopped;
+- per-user tracks: packets decoded, invalid and late packets, speech runs
+  (and how many were delayed to avoid overlapping earlier audio), length and
+  source SSRCs;
+- any unattributed packets;
 - RTP sequence gaps, duplicates, and late/out-of-order packets.
 
-Zero drops and a low high-water mark are healthy evidence. Any authoritative
-queue drop, routing-maintenance drop, unresolved identity abandonment, FLAC
-queue rejection, or writer failure prevents a clean recording disposition.
-Packet, event and playout loss block continuation even after track recovery.
-Maintenance-only queue loss can be recovered from intact journals by rebuilding
-the routine tracks and explicitly continuing. Historical separate-PCM-only
-ingress loss can likewise be recovered when the durable evidence establishes
-that no authoritative records were lost.
+Zero packet and event drops are healthy evidence. Any packet or event queue
+drop, any unattributed packet, or any track writer failure prevents a clean
+recording disposition. Packet and event loss blocks continuation even after
+track recovery. A writer failure is recovered from the intact journals with
+`recover`, then `continue`. A dropped playout record loses only real-time
+evidence: it is recorded as `playout_evidence_drop` and does not affect the
+audio or the disposition.
+
+Older sessions keep their historical rules. Maintenance-only and
+separate-PCM-only queue loss can be recovered from intact journals.
 
 Diagnostic WAV is optional and failure-isolated. Enabling it may help codec or
 alignment investigation, but it is not required for normal recording or
@@ -940,6 +1002,21 @@ Repeat the recovery even if that user was recovered before EchoScribe gained
 post-disconnect tail attribution. Older generic recovery evidence does not
 prove that the tail is present in the FLAC.
 
+### Unattributed packets
+
+Audio arrived on an SSRC which never received a Discord user mapping, so
+EchoScribe cannot say whose speech it is and will not guess. The session stops
+at `awaiting_operator` with an `unattributed_packets` failure naming the SSRCs
+and packet counts. Recovery and continuation refuse while this remains. Inspect
+the session to see the SSRC's timing and mapping evidence before deciding what
+to do.
+
+### An interrupted `reconstruct`
+
+If `reconstruct` stopped after withdrawing the old transcription, the session
+is `awaiting_operator` and other commands refuse with a message to run it
+again. Re-run the same `reconstruct` command with the same scale.
+
 ### A `.flac.part` file can be played
 
 Playability is not completeness. The `.part` suffix and `tracks.json` state are
@@ -956,6 +1033,10 @@ An empty structured result may have been rejected by the configured VAD policy o
 Parakeet. Identify the corresponding sequence in
 the session-declared work manifest and use the diagnostic replay helper in
 section 10.15. Do not edit the result or transcript files to force acceptance.
+
+For an older recording, the speech may also be missing from its
+playout-derived audio. The packet journal often still contains it; see
+`reconstruct` in section 10.5a.
 
 ## 15. Data handling and backups
 

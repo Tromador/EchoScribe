@@ -17,9 +17,11 @@ mod journal;
 mod live_flac;
 mod operation_lease;
 mod orchestration;
+mod packet_repair;
 mod participant_policy;
 mod participants;
 mod playout;
+mod reconstruction;
 mod recover;
 mod retranscription;
 mod routine_recovery;
@@ -192,6 +194,10 @@ enum Command {
     },
     RecoverWav {
         session_directory: PathBuf,
+    },
+    Reconstruct {
+        session_directory: PathBuf,
+        clock: Option<reconstruction::ArrivalClock>,
     },
     Continue {
         session_directory: PathBuf,
@@ -388,6 +394,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::RecoverWav { session_directory } => {
             return recover::recover_wav(&session_directory);
+        }
+        Command::Reconstruct {
+            session_directory,
+            clock,
+        } => {
+            return packet_repair::run(&session_directory, clock);
         }
         Command::Continue {
             session_directory,
@@ -635,6 +647,7 @@ fn parse_command_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Res
             "inspect"
                 | "recover"
                 | "recover-wav"
+                | "reconstruct"
                 | "continue"
                 | "build-work-items"
                 | "transcribe"
@@ -680,6 +693,17 @@ fn parse_command_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Res
             Some("recover-wav") => {
                 require_no_extra_args(&mut args)?;
                 Ok(Command::RecoverWav { session_directory })
+            }
+            Some("reconstruct") => {
+                let clock = args
+                    .next()
+                    .map(|value| reconstruction::ArrivalClock::parse(&value.to_string_lossy()))
+                    .transpose()?;
+                require_no_extra_args(&mut args)?;
+                Ok(Command::Reconstruct {
+                    session_directory,
+                    clock,
+                })
             }
             Some("continue") => {
                 let config_path = args.next().map(PathBuf::from);

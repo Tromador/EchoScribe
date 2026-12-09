@@ -320,11 +320,16 @@ fn validate_manifest(manifest: &SessionManifest) -> Result<()> {
         );
     }
 
+    let packet_format = if manifest.files.packets.format == journal::LEGACY_FORMAT_VERSION {
+        journal::LEGACY_FORMAT_VERSION
+    } else {
+        journal::FORMAT_VERSION
+    };
     validate_file_description(
         "packets",
         &manifest.files.packets,
         PACKET_JOURNAL_FILE_NAME,
-        journal::FORMAT_VERSION,
+        packet_format,
     )?;
     validate_playout_description(&manifest.files.playout)?;
     validate_event_description(&manifest.files.events)
@@ -406,14 +411,14 @@ fn inspect_packets(path: &Path) -> Result<PacketInspection> {
     let file = File::open(path)
         .with_context(|| format!("failed to open packet journal {}", path.display()))?;
     let mut reader = BufReader::new(file);
-    journal::read_file_header(&mut reader)
+    let format = journal::read_file_header(&mut reader)
         .with_context(|| format!("invalid packet journal header in {}", path.display()))?;
 
     let mut inspection = PacketInspection::default();
     // A truncated final record is a reportable crash tail; corruption in the
     // complete prefix remains a hard error.
     loop {
-        match journal::read_record(&mut reader)
+        match journal::read_record(&mut reader, format)
             .with_context(|| format!("invalid packet journal record in {}", path.display()))?
         {
             ReadPacketRecord::Record(record) => {

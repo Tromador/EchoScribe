@@ -2,7 +2,8 @@
 //!
 //! Callbacks extract bounded records and use non-blocking capture sends. These
 //! continuity counters are operational diagnostics; authoritative packet and
-//! playout evidence is written by the capture consumer.
+//! event evidence, and retained playout evidence, are written by the capture
+//! consumer.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -294,8 +295,8 @@ impl EventHandler for TelemetryHandler {
                 self.telemetry.observe_rtp(ssrc, sequence);
             }
             EventContext::VoiceTick(tick) => {
-                // VoiceTick is the global alignment clock and advances pending
-                // identity expiry even when a particular SSRC is silent.
+                // Real-time playout evidence only: archived audio is
+                // reconstructed from the packet journal.
                 let tick_index = self.telemetry.voice_ticks.fetch_add(1, Ordering::Relaxed);
 
                 let mut playout_packets = 0;
@@ -336,7 +337,6 @@ impl EventHandler for TelemetryHandler {
                         voice.decoded_voice.clone(),
                     );
                 }
-                self.telemetry.capture.try_advance_routing_tick(tick_index);
 
                 self.telemetry
                     .playout_packets

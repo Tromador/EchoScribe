@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::{
     operation_lease::SessionOperationLease,
     participants::ParticipantContext,
+    reconstruction::{ArrivalClock, scan_attribution},
     recover,
     routine_recovery::{
         MappingTimeline, POST_DISCONNECT_TAIL_RECOVERY_COMPLETED_PREFIX, RECOVERY_COMPLETED_PREFIX,
@@ -23,9 +24,9 @@ use crate::{
     },
     session::{
         FailureRecord, PREVIOUS_SESSION_FORMAT_VERSION, RECORDING_SESSION_FORMAT_VERSION,
-        SessionStore, WorkflowState,
+        SessionRecord, SessionStore, WorkflowState,
     },
-    track_manifest::TrackManifest,
+    track_manifest::{TrackDescription, TrackManifest, TrackState},
     verify_tracks,
 };
 
@@ -68,6 +69,10 @@ pub(crate) fn run_with_lease(
         );
     }
 
+    if session.record().packet_reconstruction_pending() {
+        bail!("an interrupted packet reconstruction has not published; run reconstruct again");
+    }
+
     let participants_path = session_directory.join(&session.record().files.participants.path);
     let participants = ParticipantContext::load(&participants_path).with_context(|| {
         format!(
@@ -96,9 +101,126 @@ pub(crate) fn run_with_lease(
     let recovery = RecoveryEvidence::from_session(&session)?;
     recovery.validate_complete_attempts()?;
 
-    let timeline = MappingTimeline::read_for_session(
-        &session_directory.join(&session.record().files.events.path),
+    if session.record().uses_packet_reconstruction() {
+        validate_packet_recording(&session_directory, session.record(), &manifest)?;
+    } else {
+        validate_playout_recording(&session_directory, session.record(), &manifest, &recovery)?;
+    }
+
+    validate_historical_failures(
+        session.record().failures.as_slice(),
         session.record().files.playout.format,
+        &manifest,
+        &recovery,
+    )?;
+    let verified_tracks = verify_tracks::verify_complete_manifest(&session_directory, &manifest)?;
+
+    let now = unix_millis_now()?;
+    if session.record().state == WorkflowState::RecordedIncomplete {
+        session.transition(WorkflowState::AwaitingOperator, now)?;
+    }
+    session.record_checkpoint(now, "recording_continuation_validated")?;
+    if let Err(error) = session.transition(WorkflowState::ReadyForTranscription, now) {
+        let message =
+            format!("failed to publish ready_for_transcription after validation: {error}");
+        let _ = session.record_failure(unix_millis_now()?, "recording_continuation", &message);
+        return Err(anyhow!(message));
+    }
+    println!(
+        "Validated {verified_tracks} routine track(s); session {} is ready for transcription.",
+        session.record().session_id
+    );
+    Ok(())
+}
+
+/// Packet sessions: the journals must be complete and fully attributable,
+/// every attributed user must have a complete track, and the manifest's
+/// provenance must describe this same journal evidence.
+fn validate_packet_recording(
+    session_directory: &Path,
+    record: &SessionRecord,
+    manifest: &TrackManifest,
+) -> Result<()> {
+    let provenance = manifest
+        .reconstruction
+        .as_ref()
+        .ok_or_else(|| anyhow!("packet session track manifest has no reconstruction provenance"))?;
+    let clock = ArrivalClock::new(
+        provenance.arrival_clock_numerator,
+        provenance.arrival_clock_denominator,
+    )?;
+    let scan = scan_attribution(session_directory, &record.files, clock)
+        .context("authoritative packet/event journal validation failed")?;
+    if let Some(unattributed) = scan.unattributed_description() {
+        bail!("cannot continue: packets have no positive Discord user attribution: {unattributed}");
+    }
+    let scanned_pairs = scan
+        .provenance
+        .ssrcs
+        .iter()
+        .map(|ssrc| (ssrc.ssrc, ssrc.discord_user_id.as_str()))
+        .collect::<Vec<_>>();
+    let manifest_pairs = provenance
+        .ssrcs
+        .iter()
+        .map(|ssrc| (ssrc.ssrc, ssrc.discord_user_id.as_str()))
+        .collect::<Vec<_>>();
+    let manifest_packets = provenance
+        .ssrcs
+        .iter()
+        .map(|ssrc| ssrc.packets)
+        .sum::<u64>();
+    let scanned_packets = scan
+        .provenance
+        .ssrcs
+        .iter()
+        .map(|ssrc| ssrc.packets)
+        .sum::<u64>();
+    if scan.provenance.packet_records != provenance.packet_records
+        || scanned_pairs != manifest_pairs
+        || scanned_packets != manifest_packets + provenance.duplicate_packets
+    {
+        bail!(
+            "track manifest provenance does not describe the current packet journal; \
+             recover the routine tracks"
+        );
+    }
+    let complete_users = manifest
+        .tracks
+        .iter()
+        .filter(|track| track.state != TrackState::Incomplete)
+        .map(TrackDescription::user_id)
+        .collect::<HashSet<_>>();
+    let mut missing_users = scan
+        .tracks
+        .iter()
+        .map(|track| track.discord_user_id)
+        .filter(|user_id| !complete_users.contains(user_id))
+        .collect::<Vec<_>>();
+    missing_users.sort_unstable();
+    if !missing_users.is_empty() {
+        bail!(
+            "cannot continue: attributable packets have no complete routine track for Discord users {}",
+            missing_users
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Historical playout-derived sessions retain their original validation.
+fn validate_playout_recording(
+    session_directory: &Path,
+    record: &SessionRecord,
+    manifest: &TrackManifest,
+    recovery: &RecoveryEvidence,
+) -> Result<()> {
+    let timeline = MappingTimeline::read_for_session(
+        &session_directory.join(&record.files.events.path),
+        record.files.playout.format,
     )?;
     if !timeline.unresolved_ssrcs().is_empty() {
         let mut unresolved = timeline
@@ -135,10 +257,8 @@ pub(crate) fn run_with_lease(
 
     let mut replay_users = HashSet::new();
     let mut unattributed_ssrcs = HashSet::new();
-    let replay = recover::replay_session_files(
-        &session_directory,
-        &session.record().files,
-        |frame, routing| {
+    let replay =
+        recover::replay_session_files(session_directory, &record.files, |frame, routing| {
             match timeline.resolve(frame.ssrc, frame.elapsed_nanos, routing)? {
                 Some(user_id) => {
                     replay_users.insert(user_id);
@@ -148,9 +268,8 @@ pub(crate) fn run_with_lease(
                 }
             }
             Ok(())
-        },
-    )
-    .context("authoritative packet/playout journal validation failed")?;
+        })
+        .context("authoritative packet/playout journal validation failed")?;
     if replay.truncated_packet_tail || replay.truncated_playout_tail {
         bail!("cannot continue with a truncated authoritative journal tail");
     }
@@ -201,30 +320,6 @@ pub(crate) fn run_with_lease(
                 .join(", ")
         );
     }
-
-    validate_historical_failures(
-        session.record().failures.as_slice(),
-        session.record().files.playout.format,
-        &manifest,
-        &recovery,
-    )?;
-    let verified_tracks = verify_tracks::verify_complete_manifest(&session_directory, &manifest)?;
-
-    let now = unix_millis_now()?;
-    if session.record().state == WorkflowState::RecordedIncomplete {
-        session.transition(WorkflowState::AwaitingOperator, now)?;
-    }
-    session.record_checkpoint(now, "recording_continuation_validated")?;
-    if let Err(error) = session.transition(WorkflowState::ReadyForTranscription, now) {
-        let message =
-            format!("failed to publish ready_for_transcription after validation: {error}");
-        let _ = session.record_failure(unix_millis_now()?, "recording_continuation", &message);
-        return Err(anyhow!(message));
-    }
-    println!(
-        "Validated {verified_tracks} routine track(s); session {} is ready for transcription.",
-        session.record().session_id
-    );
     Ok(())
 }
 
@@ -238,7 +333,9 @@ pub(crate) struct RecoveryEvidence {
 impl RecoveryEvidence {
     pub(crate) fn from_session(session: &SessionStore) -> Result<Self> {
         let mut evidence = Self::default();
-        for checkpoint in &session.record().checkpoints {
+        // Recovery evidence from before a packet reconstruction describes
+        // derived tracks which that reconstruction replaced.
+        for checkpoint in session.record().current_epoch_checkpoints() {
             if let Some(value) = checkpoint.stage.strip_prefix(RECOVERY_STARTED_PREFIX) {
                 let user = parse_checkpoint_user(value)?;
                 evidence.started_users.insert(user);
@@ -300,6 +397,42 @@ pub(crate) fn requires_all_track_recovery(failure: &FailureRecord, playout_forma
     }
 }
 
+/// Loss or corruption of authoritative recording evidence. No rebuild of
+/// derived audio can repair it.
+pub(crate) fn is_authoritative_recording_fault(
+    failure: &FailureRecord,
+    playout_format: u16,
+) -> bool {
+    match failure.kind.as_str() {
+        "capture_consumer" | "capture_consumer_task" => true,
+        "capture_authoritative_drop" => !classified_playout_only(&failure.message),
+        "capture_queue_drop" => !requires_all_track_recovery(failure, playout_format),
+        _ => false,
+    }
+}
+
+// The previous combined queue used the authoritative label even for playout alone.
+fn classified_playout_only(message: &str) -> bool {
+    let parse = || -> Option<bool> {
+        let (full, rest) = message
+            .strip_prefix("capture queue rejected ")?
+            .split_once(" records while full and ")?;
+        let (closed, rest) = rest.split_once(" after closure: 0 packet, 0 event, ")?;
+        let (playout, rest) = rest.split_once(" playout (including ")?;
+        let (audio, rest) = rest.split_once(" decoded-audio), ")?;
+        let routing = rest.strip_suffix(" routing-tick; classification consistent: true")?;
+        let count = |s: &str| s.parse::<u64>().ok();
+        let playout = count(playout)?;
+        Some(
+            playout > 0
+                && count(audio)? <= playout
+                && playout.checked_add(count(routing)?)?
+                    == count(full)?.checked_add(count(closed)?)?,
+        )
+    };
+    parse() == Some(true)
+}
+
 fn validate_historical_failures(
     failures: &[FailureRecord],
     playout_format: u16,
@@ -318,6 +451,9 @@ fn validate_historical_failures(
             continue;
         }
         match failure.kind.as_str() {
+            "capture_authoritative_drop"
+                if manifest.reconstruction.is_some()
+                    && classified_playout_only(&failure.message) => {}
             "capture_consumer" | "capture_consumer_task" | "capture_authoritative_drop" => {
                 bail!(
                     "authoritative recording fault remains unresolved: {}",
@@ -329,6 +465,7 @@ fn validate_historical_failures(
                 failure.message
             ),
             "live_flac_encoder"
+            | "live_reconstruction"
             | "live_flac_queue_full"
             | "live_flac_queue_closed"
             | "live_flac_finalization"
@@ -424,6 +561,21 @@ mod tests {
         session::{NewSession, SessionEvent, fail_record_write_after, write_event},
         track_manifest::{TrackDescription, TrackState},
     };
+
+    #[test]
+    fn historical_playout_only_drop_requires_consistent_category_counts() {
+        let message = "capture queue rejected 2 records while full and 1 after closure: 0 packet, 0 event, 2 playout (including 1 decoded-audio), 1 routing-tick; classification consistent: true";
+        assert!(classified_playout_only(message));
+        for changed in [
+            message.replace("0 packet", "1 packet"),
+            message.replace("0 event", "1 event"),
+            message.replace("1 decoded-audio", "3 decoded-audio"),
+            message.replace("1 routing-tick", "0 routing-tick"),
+            message.replace("true", "false"),
+        ] {
+            assert!(!classified_playout_only(&changed));
+        }
+    }
 
     #[test]
     fn continue_refuses_while_a_required_track_is_incomplete() {
@@ -822,7 +974,7 @@ mod tests {
         fs::create_dir(directory.join(TRACK_DIRECTORY_NAME)).unwrap();
 
         let participants = ParticipantContext::empty_for_test();
-        let mut session = SessionStore::create(
+        SessionStore::create(
             &directory,
             NewSession {
                 session_id: directory.file_name().unwrap().to_str().unwrap(),
@@ -834,6 +986,9 @@ mod tests {
             },
         )
         .unwrap();
+        // These tests exercise the historical playout-derived path.
+        crate::session::make_legacy_recording_for_test(&directory);
+        let mut session = SessionStore::load(&directory).unwrap();
         session
             .transition(WorkflowState::RecordedIncomplete, 2_000)
             .unwrap();
@@ -842,7 +997,7 @@ mod tests {
             .unwrap();
 
         let mut packet_bytes = Vec::new();
-        journal::write_file_header(&mut packet_bytes).unwrap();
+        journal::write_legacy_file_header(&mut packet_bytes).unwrap();
         fs::write(directory.join(PACKET_JOURNAL_FILE_NAME), packet_bytes).unwrap();
 
         let mut playout_bytes = Vec::new();

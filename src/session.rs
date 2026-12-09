@@ -23,10 +23,10 @@ use crate::{
         EVENT_JOURNAL_FILE_NAME, LEGACY_PARTICIPANT_SNAPSHOT_FORMAT_VERSION,
         LEGACY_TRACK_MANIFEST_FORMAT_VERSION, LEGACY_TRANSCRIPT_FORMAT_VERSION,
         LEGACY_TRANSCRIPTION_RESULT_FORMAT_VERSION, LEGACY_WORK_ITEM_MANIFEST_FORMAT_VERSION,
-        PACKET_JOURNAL_FILE_NAME, PARTICIPANT_SNAPSHOT_FILE_NAME,
-        PARTICIPANT_SNAPSHOT_FORMAT_VERSION, PLAYOUT_JOURNAL_FILE_NAME, TRACK_MANIFEST_FILE_NAME,
-        TRACK_MANIFEST_FORMAT_VERSION, TRANSCRIPT_FORMAT_VERSION,
-        TRANSCRIPTION_RESULT_FORMAT_VERSION, TRANSCRIPTION_RESULTS_PATH,
+        PACKET_JOURNAL_FILE_NAME, PACKET_TRACK_MANIFEST_FORMAT_VERSION,
+        PARTICIPANT_SNAPSHOT_FILE_NAME, PARTICIPANT_SNAPSHOT_FORMAT_VERSION,
+        PLAYOUT_JOURNAL_FILE_NAME, TRACK_MANIFEST_FILE_NAME, TRACK_MANIFEST_FORMAT_VERSION,
+        TRANSCRIPT_FORMAT_VERSION, TRANSCRIPTION_RESULT_FORMAT_VERSION, TRANSCRIPTION_RESULTS_PATH,
         WORK_ITEM_MANIFEST_FORMAT_VERSION, WORK_ITEM_MANIFEST_PATH,
     },
     participants::ParticipantContext,
@@ -39,6 +39,11 @@ pub(crate) const PREVIOUS_SESSION_FORMAT_VERSION: u16 = 3;
 pub(crate) const LEGACY_SESSION_FORMAT_VERSION: u16 = 2;
 pub(crate) const LEGACY_EVENT_FORMAT_VERSION: u16 = 1;
 pub(crate) const EVENT_FORMAT_VERSION: u16 = 2;
+
+/// Begins a reconstruction epoch: stage evidence recorded before it describes
+/// derived audio and transcription authority which no longer exists.
+pub(crate) const PACKET_RECONSTRUCTION_STARTED: &str = "packet_reconstruction_started";
+pub(crate) const PACKET_RECONSTRUCTION_PUBLISHED: &str = "packet_reconstruction_published";
 
 const SESSION_FILE_NAME: &str = "session.json";
 const SESSION_TEMP_FILE_NAME: &str = ".session.json.tmp";
@@ -100,6 +105,8 @@ pub(crate) struct DiscordSession {
 #[serde(deny_unknown_fields)]
 /// Internal artefact manifest; paths are relative to the session directory.
 pub(crate) struct SessionFiles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) journal_cutoff: Option<JournalCutoff>,
     pub(crate) packets: FileDescription,
     pub(crate) playout: FileDescription,
     pub(crate) events: FileDescription,
@@ -111,6 +118,14 @@ pub(crate) struct SessionFiles {
     pub(crate) results: Option<FileDescription>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) transcript: Option<FileDescription>,
+}
+
+/// Recoverable prefix of immutable packet/event journals after interrupted capture.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JournalCutoff {
+    pub(crate) packet_bytes: u64,
+    pub(crate) events: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -171,6 +186,7 @@ impl SessionRecord {
                 channel_id: input.channel_id.to_owned(),
             },
             files: SessionFiles {
+                journal_cutoff: None,
                 packets: FileDescription {
                     path: PACKET_JOURNAL_FILE_NAME.to_owned(),
                     format: crate::journal::FORMAT_VERSION,
@@ -187,9 +203,10 @@ impl SessionRecord {
                     path: PARTICIPANT_SNAPSHOT_FILE_NAME.to_owned(),
                     format: input.participants.format_version(),
                 },
+                // New recordings derive their routine tracks from packets.
                 tracks: FileDescription {
                     path: TRACK_MANIFEST_FILE_NAME.to_owned(),
-                    format: input.participants.format_version(),
+                    format: PACKET_TRACK_MANIFEST_FORMAT_VERSION,
                 },
                 work_items: None,
                 results: None,
@@ -260,12 +277,29 @@ impl SessionRecord {
             ));
         }
 
+        if let Some(cutoff) = self.files.journal_cutoff {
+            if cutoff.packet_bytes < 12
+                || self.files.packets.format != crate::journal::FORMAT_VERSION
+                || !self
+                    .failures
+                    .iter()
+                    .any(|failure| failure.kind == "recording_interrupted")
+            {
+                return Err(invalid_data(
+                    "journal cutoff requires interrupted packet capture",
+                ));
+            }
+        }
         validate_relative_artifact_path("packets", &self.files.packets.path)?;
         if self.files.packets.path != PACKET_JOURNAL_FILE_NAME
-            || self.files.packets.format != crate::journal::FORMAT_VERSION
+            || !matches!(
+                self.files.packets.format,
+                crate::journal::LEGACY_FORMAT_VERSION | crate::journal::FORMAT_VERSION
+            )
         {
             return Err(invalid_data(format!(
-                "session file packets must be {PACKET_JOURNAL_FILE_NAME:?} format {}",
+                "session file packets must be {PACKET_JOURNAL_FILE_NAME:?} format {} or {}",
+                crate::journal::LEGACY_FORMAT_VERSION,
                 crate::journal::FORMAT_VERSION
             )));
         }
@@ -294,15 +328,21 @@ impl SessionRecord {
             ));
         }
         validate_relative_artifact_path("tracks", &self.files.tracks.path)?;
-        if self.files.tracks.path != TRACK_MANIFEST_FILE_NAME
-            || !matches!(
-                self.files.tracks.format,
-                LEGACY_TRACK_MANIFEST_FORMAT_VERSION | TRACK_MANIFEST_FORMAT_VERSION
-            )
-            || self.files.tracks.format != self.files.participants.format
-        {
+        // Playout-derived manifests (1, 2) share the participant format and
+        // exist only for historical format-1 packet journals. Packet
+        // reconstruction (3) is mandatory for the current packet format.
+        let tracks_valid = match self.files.tracks.format {
+            LEGACY_TRACK_MANIFEST_FORMAT_VERSION | TRACK_MANIFEST_FORMAT_VERSION => {
+                self.files.tracks.format == self.files.participants.format
+                    && self.files.packets.format == crate::journal::LEGACY_FORMAT_VERSION
+            }
+            PACKET_TRACK_MANIFEST_FORMAT_VERSION => true,
+            _ => false,
+        };
+        if self.files.tracks.path != TRACK_MANIFEST_FILE_NAME || !tracks_valid {
             return Err(invalid_data(
-                "session track and participant artefacts must use one supported matching format",
+                "session track manifest format is unsupported or inconsistent with its \
+                 packet journal and participant snapshot",
             ));
         }
         validate_relative_artifact_path("events", &self.files.events.path)?;
@@ -446,6 +486,11 @@ impl SessionRecord {
             ));
         }
 
+        if self.packet_reconstruction_pending() && self.state != WorkflowState::AwaitingOperator {
+            return Err(invalid_data(
+                "pending packet reconstruction requires awaiting_operator",
+            ));
+        }
         for failure in &self.failures {
             validate_label("failure kind", &failure.kind)?;
             if failure.message.trim().is_empty() {
@@ -456,7 +501,7 @@ impl SessionRecord {
             validate_label("checkpoint stage", &checkpoint.stage)?;
         }
         let has_work_manifest_checkpoint = self
-            .checkpoints
+            .current_epoch_checkpoints()
             .iter()
             .any(|checkpoint| checkpoint.stage == "work_manifest_built");
         if self.files.work_items.is_some() != has_work_manifest_checkpoint {
@@ -466,6 +511,35 @@ impl SessionRecord {
         }
 
         Ok(())
+    }
+
+    /// Checkpoints recorded since the latest packet reconstruction began.
+    /// Stage evidence from earlier epochs remains as history but must not
+    /// describe the current tracks, work manifest or results.
+    pub(crate) fn current_epoch_checkpoints(&self) -> &[CheckpointRecord] {
+        let start = self
+            .checkpoints
+            .iter()
+            .rposition(|checkpoint| checkpoint.stage == PACKET_RECONSTRUCTION_STARTED)
+            .map_or(0, |index| index + 1);
+        &self.checkpoints[start..]
+    }
+
+    /// A reconstruction began replacing derived audio but has not published.
+    pub(crate) fn packet_reconstruction_pending(&self) -> bool {
+        self.checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.stage == PACKET_RECONSTRUCTION_STARTED)
+            && !self
+                .current_epoch_checkpoints()
+                .iter()
+                .any(|checkpoint| checkpoint.stage == PACKET_RECONSTRUCTION_PUBLISHED)
+    }
+
+    /// Routine tracks, recovery and activity come from packet reconstruction.
+    pub(crate) fn uses_packet_reconstruction(&self) -> bool {
+        self.files.packets.format == crate::journal::FORMAT_VERSION
+            || self.files.tracks.format == PACKET_TRACK_MANIFEST_FORMAT_VERSION
     }
 }
 
@@ -884,6 +958,60 @@ impl SessionStore {
         self.persist(updated)
     }
 
+    /// Withdraw work-manifest, result and transcript authority before derived
+    /// audio is replaced by packet reconstruction. Recording times and all
+    /// failure/checkpoint history are retained. The session waits at the
+    /// operator boundary until `publish_packet_reconstruction` succeeds, so an
+    /// interrupted publication cannot leave old results claiming new audio.
+    pub(crate) fn begin_packet_reconstruction(&mut self, at_unix_millis: u64) -> io::Result<()> {
+        if self.record.state == WorkflowState::Recording {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "packet reconstruction requires a stopped recording; run recover for an \
+                 interrupted recording",
+            ));
+        }
+        let mut updated = self.record.clone();
+        updated.format = RECORDING_SESSION_FORMAT_VERSION;
+        updated.files.work_items = None;
+        updated.files.results = None;
+        updated.files.transcript = None;
+        updated.state = WorkflowState::AwaitingOperator;
+        updated.checkpoints.push(CheckpointRecord {
+            completed_at_unix_millis: at_unix_millis,
+            stage: PACKET_RECONSTRUCTION_STARTED.to_owned(),
+        });
+        self.persist(updated)
+    }
+
+    /// Declare the published packet-reconstructed manifest and return the
+    /// session to the ready boundary in one authority replacement.
+    pub(crate) fn publish_packet_reconstruction(&mut self, at_unix_millis: u64) -> io::Result<()> {
+        if self.record.format != RECORDING_SESSION_FORMAT_VERSION
+            || self.record.state != WorkflowState::AwaitingOperator
+            || !self.record.packet_reconstruction_pending()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "packet reconstruction publication requires the matching started reconstruction",
+            ));
+        }
+        let mut updated = self.record.clone();
+        updated.files.tracks.format = PACKET_TRACK_MANIFEST_FORMAT_VERSION;
+        updated.state = WorkflowState::ReadyForTranscription;
+        updated.checkpoints.push(CheckpointRecord {
+            completed_at_unix_millis: at_unix_millis,
+            stage: PACKET_RECONSTRUCTION_PUBLISHED.to_owned(),
+        });
+        self.persist(updated)
+    }
+
+    pub(crate) fn publish_journal_cutoff(&mut self, cutoff: JournalCutoff) -> io::Result<()> {
+        let mut updated = self.record.clone();
+        updated.files.journal_cutoff = Some(cutoff);
+        self.persist(updated)
+    }
+
     fn persist(&mut self, updated: SessionRecord) -> io::Result<()> {
         // Do not mutate the in-memory authority until the replacement is
         // validated and durably published.
@@ -1011,6 +1139,17 @@ fn write_record_atomically(session_directory: &Path, record: &SessionRecord) -> 
         SESSION_FILE_NAME,
         &bytes,
     )
+}
+
+/// Convert a freshly created test session into the historical
+/// playout-derived shape: packet format 1 and a participant-format manifest.
+#[cfg(test)]
+pub(crate) fn make_legacy_recording_for_test(session_directory: &Path) {
+    let path = session_directory.join(SESSION_FILE_NAME);
+    let mut record = read_record(&path).unwrap();
+    record.files.packets.format = crate::journal::LEGACY_FORMAT_VERSION;
+    record.files.tracks.format = record.files.participants.format;
+    write_record_atomically(session_directory, &record).unwrap();
 }
 
 #[cfg(test)]
@@ -1239,6 +1378,8 @@ impl SessionEvent {
         }
     }
 
+    /// Historical evidence written by the retired playout router.
+    #[cfg(test)]
     pub(crate) fn unresolved_ssrc_abandoned(
         elapsed_nanos: u64,
         ssrc: u32,
@@ -1297,7 +1438,12 @@ mod tests {
         assert_eq!(store.record().configuration_version, 1);
         assert_eq!(store.record().discord.guild_id, "123");
         assert_eq!(store.record().discord.channel_id, "456");
-        assert_eq!(store.record().files.packets.format, 1);
+        // New recordings are packet-authoritative, independent of the
+        // participant snapshot format.
+        assert_eq!(
+            store.record().files.packets.format,
+            crate::journal::FORMAT_VERSION
+        );
         assert_eq!(
             store.record().files.playout.format,
             crate::playout::FORMAT_VERSION
@@ -1306,7 +1452,11 @@ mod tests {
         assert_eq!(store.record().files.participants.path, "participants.toml");
         assert_eq!(store.record().files.participants.format, 1);
         assert_eq!(store.record().files.tracks.path, "tracks.json");
-        assert_eq!(store.record().files.tracks.format, 1);
+        assert_eq!(
+            store.record().files.tracks.format,
+            PACKET_TRACK_MANIFEST_FORMAT_VERSION
+        );
+        assert!(store.record().uses_packet_reconstruction());
         assert_eq!(store.record().files.work_items, None);
         assert_eq!(store.record().files.results, None);
         assert!(store.record().failures.is_empty());
@@ -1336,8 +1486,82 @@ mod tests {
         );
         assert_eq!(
             store.record().files.tracks.format,
-            TRACK_MANIFEST_FORMAT_VERSION
+            PACKET_TRACK_MANIFEST_FORMAT_VERSION
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn playout_derived_manifests_remain_valid_only_for_historical_packets() {
+        let directory = test_directory("historical-track-formats");
+        let participants = ParticipantContext::empty_for_test();
+        let store = create_store(&directory, &participants);
+        let mut record = store.record().clone();
+        record.files.tracks.format = record.files.participants.format;
+        // A playout-derived manifest cannot describe a current packet journal.
+        assert!(record.validate().is_err());
+        record.files.packets.format = crate::journal::LEGACY_FORMAT_VERSION;
+        record.validate().unwrap();
+        assert!(!record.uses_packet_reconstruction());
+        // Historical packets may also carry a packet-reconstructed manifest.
+        record.files.tracks.format = PACKET_TRACK_MANIFEST_FORMAT_VERSION;
+        record.validate().unwrap();
+        assert!(record.uses_packet_reconstruction());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn packet_reconstruction_withdraws_transcription_authority_and_scopes_history() {
+        let directory = test_directory("packet-reconstruction-epoch");
+        let participants = ParticipantContext::empty_for_test();
+        let mut store = create_store(&directory, &participants);
+        store
+            .transition(WorkflowState::RecordedClean, 2_000)
+            .unwrap();
+        store
+            .transition(WorkflowState::ReadyForTranscription, 2_001)
+            .unwrap();
+        store.publish_work_manifest(2_002).unwrap();
+        fs::create_dir_all(directory.join("transcription")).unwrap();
+        store.publish_transcription_start(2_003).unwrap();
+        store
+            .record_checkpoint(2_004, "transcription_resume_applied_7")
+            .unwrap();
+        store.publish_transcription_complete(2_005).unwrap();
+        store.record_failure(2_006, "test_history", "kept").unwrap();
+        let stopped = store.record().stopped_at_unix_millis;
+
+        store.begin_packet_reconstruction(3_000).unwrap();
+
+        let record = store.record();
+        assert_eq!(record.format, RECORDING_SESSION_FORMAT_VERSION);
+        assert_eq!(record.state, WorkflowState::AwaitingOperator);
+        assert!(record.files.work_items.is_none());
+        assert!(record.files.results.is_none());
+        assert!(record.packet_reconstruction_pending());
+        assert!(record.current_epoch_checkpoints().is_empty());
+        // Earlier history survives but no longer describes current authority.
+        assert!(
+            record
+                .checkpoints
+                .iter()
+                .any(|checkpoint| checkpoint.stage == "work_manifest_built")
+        );
+        assert_eq!(record.failures.len(), 1);
+        assert_eq!(record.stopped_at_unix_millis, stopped);
+        assert!(SessionStore::load(&directory).is_ok());
+
+        store.publish_packet_reconstruction(3_001).unwrap();
+        let record = store.record();
+        assert_eq!(record.state, WorkflowState::ReadyForTranscription);
+        assert_eq!(
+            record.files.tracks.format,
+            PACKET_TRACK_MANIFEST_FORMAT_VERSION
+        );
+        assert!(!record.packet_reconstruction_pending());
+        // A new work manifest in this epoch is valid again.
+        store.publish_work_manifest(3_002).unwrap();
+        assert!(store.publish_packet_reconstruction(3_003).is_err());
         fs::remove_dir_all(directory).unwrap();
     }
 

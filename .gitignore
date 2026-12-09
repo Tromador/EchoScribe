@@ -1,6 +1,7 @@
 /echoscribe.toml
 /participants.toml
 /vocabulary.txt
+/vocabulary.wotbs.*
 /recordings/
 /target/
 /diagnostics/
